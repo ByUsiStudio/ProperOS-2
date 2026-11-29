@@ -1150,7 +1150,7 @@ int main(int argc, char **argv)
             ui_end(&I.ui);
             /* page_progress 会在本帧绘制期间把 page 改成 PG_DONE/PG_ERROR，
              * 此时必须再来一帧，否则界面停在 100% 进度条不再刷新。 */
-            dirty = (I.page != draw_page);
+            dirty = ((int)I.page != draw_page);
         }
     }
 
