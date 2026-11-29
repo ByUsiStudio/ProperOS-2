@@ -84,7 +84,7 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
    在 WSL2 里构建时建议把仓库复制到 ext4（`~/po25`）而不是 `/mnt/c|e`，
    构建需要 root，测试不需要：`bash system/src/tests/run-tests.sh`。
 
-   本轮修复与测试记录见 `[system/docs/12-缺陷修复与回归测试.md]`。
+   本轮修复与测试记录见 `[system/docs/12-缺陷修复与回归测试.md](/system/docs/12-缺陷修复与回归测试.md)`。
 
 4. 官网
      ```bash
@@ -103,8 +103,8 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
   ProLoader 解锁密钥、应用商店与 `/ht_admin` 管理后台；首次启动打印临时
   管理密钥并强制改密，其他路径 302 到 `[https://www.properos.cn](https://www.properos.cn)`。
 - **官网账户**：`[system/site/account.html](/system/site/account.html)` 对接 `[https://yunserverapi.properos.cn](https://yunserverapi.properos.cn)`；
-  后端可通过 `CDIFIT_MODE=proxy` 对接 [**https://www.cdifit.cn**](https://www.cdifit.cn)（Cloudreve v4）
-  的登录/用户信息/OAuth API（`[docs.cdifit.com](https://docs.cdifit.com)` 仅为文档站）。
+  后端可通过 `CDIFIT_MODE=proxy` 对接 [**https://www.cdifit.cn**](https://www.cdifit.cn)
+  的登录/用户信息/OAuth API（`[https://docs.cdifit.com](https://docs.cdifit.com)` 仅为文档站）。
 - **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
   不再使用 JSON UI；11 个系统应用均已提供原生版本，构建时默认覆盖 JSON UI。
 
