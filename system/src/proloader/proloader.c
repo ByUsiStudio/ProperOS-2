@@ -40,6 +40,11 @@ static void read_cmdline(void)
     if (s) {
         snprintf(g_cmdline, sizeof(g_cmdline), "%s", s);
         free(s);
+        /* /proc/cmdline 以换行结尾；不修剪会让最后一个 key 的值带上 '\n' */
+        size_t l = strlen(g_cmdline);
+        while (l > 0 && (g_cmdline[l - 1] == '\n' || g_cmdline[l - 1] == '\r' ||
+                         g_cmdline[l - 1] == ' ' || g_cmdline[l - 1] == '\t'))
+            g_cmdline[--l] = '\0';
     } else {
         g_cmdline[0] = '\0';
     }
@@ -51,12 +56,14 @@ static const char *cmdline_get(const char *key, char *out, size_t outlen)
     size_t klen = strlen(key);
     const char *p = g_cmdline;
     while (p && *p) {
-        while (*p == ' ') p++;
-        if (!strncmp(p, key, klen) && (p[klen] == '=' || p[klen] == ' ' || p[klen] == '\0')) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!strncmp(p, key, klen) && (p[klen] == '=' || p[klen] == ' ' || p[klen] == '\t' ||
+                                       p[klen] == '\n' || p[klen] == '\r' || p[klen] == '\0')) {
             if (p[klen] == '=') {
                 const char *v = p + klen + 1;
                 size_t i = 0;
-                while (v[i] && v[i] != ' ' && i + 1 < outlen) { out[i] = v[i]; i++; }
+                while (v[i] && v[i] != ' ' && v[i] != '\t' && v[i] != '\n' &&
+                       v[i] != '\r' && i + 1 < outlen) { out[i] = v[i]; i++; }
                 out[i] = '\0';
             } else {
                 snprintf(out, outlen, "1");

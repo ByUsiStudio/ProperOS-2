@@ -10,6 +10,10 @@
 #   KERNEL=/path/to/Image QEMU=qemu-system-aarch64 bash qemu-boot-test.sh
 #   （KERNEL 必填；QEMU 可选，留空只生成镜像）
 #
+# 设备名可覆盖：某些 QEMU/固件组合下 virtio-mmio 的枚举顺序是反的
+# （实测 Windows QEMU 11.1：d0→vdc、d2→vda）。若启动日志里
+# “ESP: /dev/vda” 后报 FAT 无效，把 ESP_DEV/DATA_DEV 对调即可。
+#
 # 成功标志：串口输出 PROPEROS_INTEGRATION_OK
 set -euo pipefail
 
@@ -104,11 +108,14 @@ echo "images: $WORK/{esp,system,data}.img + initramfs.cpio.gz"
 
 # ---------- 可选：直接跑 QEMU（Linux 宿主） ----------
 if [ -n "${QEMU:-}" ]; then
+    ESP_DEV="${ESP_DEV:-/dev/vda}"
+    SYSTEM_DEV="${SYSTEM_DEV:-/dev/vdb}"
+    DATA_DEV="${DATA_DEV:-/dev/vdc}"
     rm -f "$WORK/serial.log"
     timeout "${TIMEOUT:-240}" "$QEMU" \
         -M virt -cpu cortex-a72 -m 1024 -smp 2 -nographic -no-reboot \
         -kernel "$KERNEL" -initrd "$WORK/initramfs.cpio.gz" \
-        -append "console=ttyAMA0,115200 properos.esp=/dev/vda properos.system=/dev/vdb properos.data=/dev/vdc properos.slot=a" \
+        -append "console=ttyAMA0,115200 properos.esp=$ESP_DEV properos.system=$SYSTEM_DEV properos.data=$DATA_DEV properos.slot=a" \
         -drive if=none,id=d0,file="$WORK/esp.img",format=raw \
         -device virtio-blk-device,drive=d0 \
         -drive if=none,id=d1,file="$WORK/system.img",format=raw \
