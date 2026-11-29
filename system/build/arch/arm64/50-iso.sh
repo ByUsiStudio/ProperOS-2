@@ -33,6 +33,9 @@ ln -sf /usr/lib/systemd/system/properos-live-installer.service \
 # 注意：这里不能再改 $LIVE 的内容（清空 fstab、mask 单元……），因为 squashfs
 # 就是安装器要拷贝给目标设备的“系统本体”，改了会把 live 专用配置装到设备上。
 # live 运行期需要的改动一律放到 installer/init 里写进 overlay 上层。
+# cp -al 之后 $LIVE/etc/issue 与源 rootfs 是同一个 inode，直接 `cat >` 会
+# 就地改写源 rootfs（并随 squashfs 装进目标机），所以先删链接再新建。
+rm -f "$LIVE/etc/issue"
 cat > "$LIVE/etc/issue" <<'EOF'
 ProperOS 25.0.0 Mobile Installer
 EOF

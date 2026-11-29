@@ -30,9 +30,11 @@ mountpoint -q "$ROOT/dev"  || mount --bind /dev "$ROOT/dev"
 mountpoint -q "$ROOT/dev/pts" || mount --bind /dev/pts "$ROOT/dev/pts"
 cp -f /etc/resolv.conf "$ROOT/etc/resolv.conf"
 
-# 安装器界面依赖
-if [ ! -x "$ROOT/usr/bin/whiptail" ]; then
-    # ---- Plasma Mobile：真正的 KDE 桌面，不是自绘复刻 ----
+# 挂载点必须存在于只读系统分区里：StBoot 要在这里挂 /data，
+# 缺了它 mkdir_p 会因 EROFS 失败，数据分区永远挂不上。
+mkdir -p "$ROOT"/{data,boot/efi,tmp,run,opt/properos/apps}
+
+# ---- Plasma Mobile：真正的 KDE 桌面，不是自绘复刻 ----
 # 需要构建机能透明执行 aarch64 程序：
 #   sudo update-binfmts --import     # 注册 qemu-aarch64
 if [ ! -x "$ROOT/usr/bin/startplasmamobile" ]; then
@@ -54,7 +56,9 @@ if [ ! -x "$ROOT/usr/bin/startplasmamobile" ]; then
     ' >>"$WORK/plasma-arm64.log" 2>&1 || warn "Plasma Mobile 安装失败，见 $WORK/plasma-arm64.log"
 fi
 
-log "安装 whiptail"
+# whiptail 单独判断：debootstrap 的 PKGS 里已有，缺失时才补装
+if [ ! -x "$ROOT/usr/bin/whiptail" ]; then
+    log "安装 whiptail"
     chroot "$ROOT" bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq whiptail" || warn "whiptail 安装失败"
 fi
 

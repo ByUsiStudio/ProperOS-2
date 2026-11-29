@@ -156,7 +156,7 @@ find_live_source() {
 }
 
 require_tools() {
-    for t in parted mkfs.ext4 mkfs.fat tar blkid; do
+    for t in parted mkfs.ext4 mkfs.fat tar blkid lsblk findmnt mountpoint sgdisk wipefs partprobe; do
         command -v "$t" >/dev/null || die "Required tool missing: $t"
     done
 }
@@ -188,9 +188,10 @@ partition_disk() {
 
     log "partition: disk=$disk total=${total_mib}MiB system=${sys_mib}MiB arch=$ARCH"
 
-    wipefs -a "$disk" >/dev/null 2>&1 || true
-    sgdisk --zap-all "$disk" >/dev/null 2>&1 || true
-    parted -s "$disk" mklabel gpt
+    # 破坏性操作失败必须停下：继续分区只会在半毁的盘上装出坏系统
+    wipefs -a "$disk" >/dev/null 2>&1 || die "wipefs failed on $disk"
+    sgdisk --zap-all "$disk" >/dev/null 2>&1 || die "sgdisk --zap-all failed on $disk"
+    parted -s "$disk" mklabel gpt || die "parted mklabel failed on $disk"
 
     local idx=1 esp_start=1
     if [ "$ARCH" = "amd64" ]; then
@@ -246,6 +247,11 @@ mount_target() {
     mount "$DATA" "$MNT/data" || die "Cannot mount data partition"
     mkdir -p "$ESP_MNT"
     mount "$ESP" "$ESP_MNT" || die "Cannot mount ESP"
+    # chroot 里的 grub-install / passwd 需要 /dev /proc /sys
+    for d in dev proc sys; do
+        mkdir -p "$MNT/$d"
+        mount --bind "/$d" "$MNT/$d" || die "Cannot bind /$d into target"
+    done
 }
 
 # ---------------- 复制 ----------------
@@ -427,26 +433,39 @@ EOF
 }
 
 install_bootloader() {
+    # 引导器是唯一启动通道：失败不能降级成警告，否则装完是一块不可启动的盘
     if [ "$ARCH" = "arm64" ]; then
         if [ -f /usr/lib/properos/boot/BOOTAA64.EFI ]; then
-            cp -f /usr/lib/properos/boot/BOOTAA64.EFI "$ESP_MNT/EFI/BOOT/BOOTAA64.EFI"
+            cp -f /usr/lib/properos/boot/BOOTAA64.EFI "$ESP_MNT/EFI/BOOT/BOOTAA64.EFI" \
+                || die "Cannot copy BOOTAA64.EFI"
             c_ok "ARM64 UEFI boot loader installed"
         else
             chroot "$MNT" grub-install --target=arm64-efi --efi-directory=/boot/efi \
                 --boot-directory=/boot/efi/boot --removable --no-nvram 2>&1 | sed 's/^/    /' | log \
-                || c_warn "grub-install arm64-efi failed"
+                || die "grub-install arm64-efi failed"
         fi
+        [ -f "$ESP_MNT/EFI/BOOT/BOOTAA64.EFI" ] || die "ARM64 boot loader missing from ESP"
     else
-        cp -f /usr/lib/properos/boot/BOOTX64.EFI "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" 2>/dev/null || true
+        if [ -f /usr/lib/properos/boot/BOOTX64.EFI ]; then
+            cp -f /usr/lib/properos/boot/BOOTX64.EFI "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" \
+                || die "Cannot copy BOOTX64.EFI"
+        fi
         chroot "$MNT" grub-install --target=i386-pc --recheck \
             --boot-directory=/boot/efi/boot "$DISK" 2>&1 | sed 's/^/    /' | log \
-            || c_warn "BIOS grub-install failed (UEFI-only devices can ignore)"
+            || { [ -f "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] || die "BIOS grub-install failed"; }
     fi
+    [ -f "$ESP_MNT/boot/grub/grub.cfg" ] || die "grub.cfg missing from ESP"
 }
 
 setup_services() {
     rm -f "$MNT/etc/systemd/system/multi-user.target.wants/properos-live-installer.service"
     rm -f "$MNT/etc/systemd/system/properos-live-installer.service"
+
+    # live 镜像里的 mask 会随 squashfs 复制到目标机：必须显式解除，
+    # 否则 tty1 自动登录与串口 getty 永远不启动。
+    rm -f "$MNT/etc/systemd/system/getty@tty1.service"
+    rm -f "$MNT/etc/systemd/system/serial-getty@ttyS0.service"
+    rm -f "$MNT/etc/systemd/system/serial-getty@ttyAMA0.service"
 
     local wants="$MNT/etc/systemd/system/multi-user.target.wants"
     mkdir -p "$wants" "$MNT/etc/systemd/system/sockets.target.wants"
@@ -487,10 +506,16 @@ setup_services() {
 }
 
 cleanup_target() {
+    local m failed=0
+    # 先解 bind，再按 ESP → data → 根的逆序卸载
+    for m in "$MNT/dev" "$MNT/proc" "$MNT/sys"; do
+        if mountpoint -q "$m"; then umount -R "$m" || failed=1; fi
+    done
     for m in "$ESP_MNT" "$MNT/data" "$MNT"; do
-        mountpoint -q "$m" && umount -R "$m" 2>/dev/null || true
+        if mountpoint -q "$m"; then umount -R "$m" || failed=1; fi
     done
     sync
+    [ "$failed" -eq 0 ] || die "目标分区仍有挂载点无法卸载，拒绝报告安装成功"
 }
 
 # ---------------- 安装 ----------------
@@ -500,6 +525,18 @@ do_install() {
     require_tools
     [ -n "$DISK" ] || die "No target disk"
     [ -b "$DISK" ] || die "Not a block device: $DISK"
+    # 必须是整盘，不能是分区：sgdisk/parted 会把分区表写到分区里
+    local dtype
+    dtype=$(lsblk -dno TYPE "$DISK" 2>/dev/null || true)
+    [ "$dtype" = "disk" ] || die "Not a whole disk: $DISK (type=${dtype:-unknown})"
+    if findmnt -no SOURCE "$DISK" >/dev/null 2>&1; then
+        die "Target disk is mounted: $DISK"
+    fi
+    local rootsrc
+    rootsrc=$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[.*//')
+    case "$rootsrc" in
+        "$DISK"|"$DISK"*) die "Refusing to install onto the running root device: $DISK" ;;
+    esac
 
     if [ "$FORCE" -ne 1 ] && [ "$AUTO" -ne 1 ] && [ "$PROGRESS" -ne 1 ]; then
         ui_yesno "Confirm" "All data on $DISK will be destroyed.\n\nContinue?" || exit 1
@@ -610,9 +647,9 @@ done
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --disk) DISK="$2"; AUTO=1; shift 2 ;;
-        --hostname) HOSTNAME_T="$2"; shift 2 ;;
-        --password) ROOT_PASS="$2"; shift 2 ;;
+        --disk) [ $# -ge 2 ] || die "--disk requires an argument"; DISK="$2"; AUTO=1; shift 2 ;;
+        --hostname) [ $# -ge 2 ] || die "--hostname requires an argument"; HOSTNAME_T="$2"; shift 2 ;;
+        --password) [ $# -ge 2 ] || die "--password requires an argument"; ROOT_PASS="$2"; shift 2 ;;
         --blank-password) ROOT_PASS=""; shift ;;
         --yes|-y) AUTO=1; shift ;;
         --force) FORCE=1; shift ;;

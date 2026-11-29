@@ -13,6 +13,9 @@ console-setup,kbd,locales,tzdata,file,rsync,psmisc \
         "$DEBIAN_SUITE" "$ROOTFS" "$DEBIAN_MIRROR"
 fi
 
+# 只读系统分区上的挂载点必须预先存在（StBoot 挂 /data 用）
+mkdir -p "$ROOTFS"/{data,boot/efi,tmp,run}
+
 log "写入系统标识"
 cat > "$ROOTFS/etc/properos-release" <<EOF
 NAME="ProperOS"

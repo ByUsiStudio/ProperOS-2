@@ -57,7 +57,7 @@ install)
 
     echo "--- 安装日志末尾 ---"
     tail -30 "$LOG"
-    if grep -q "安装完成" "$LOG"; then
+    if grep -qE "install complete|安装完成" "$LOG"; then
         echo "[PASS] 无人值守安装完成"
     else
         echo "[FAIL] 安装未完成"; exit 1
