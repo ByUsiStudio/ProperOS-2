@@ -29,7 +29,8 @@ typedef struct {
     char  name[64];
     char  exec[512];
     char  user[32];
-    int   restart;          /* 0=never 1=on-failure 2=always */
+    int   restart;          /* 当前生效策略：0=never 1=on-failure 2=always */
+    int   restart_cfg;      /* 配置文件里的原始策略，start/restart 后恢复 */
     int   pid;
     int   restarts;
     int   running;
@@ -74,6 +75,7 @@ static void load_services(void)
         snprintf(s->user, sizeof(s->user), "%s", kv_get(&kv, "User", "root"));
         const char *r = kv_get(&kv, "Restart", "on-failure");
         s->restart = !strcmp(r, "always") ? 2 : (!strcmp(r, "never") ? 0 : 1);
+        s->restart_cfg = s->restart;
         s->pid = -1;
         kv_free(&kv);
 
@@ -286,6 +288,8 @@ static void handle_command(int fd)
         } else if (!strcmp(action, "start")) {
             if (s->running) { reply(fd, "OK 已在运行"); return; }
             s->restarts = 0;
+            /* stop 会把策略临时置 0（避免刚停就被拉起）；手动 start 要恢复 */
+            s->restart = s->restart_cfg;
             reply(fd, spawn_service(s) == 0 ? "OK 已启动" : "ERR 启动失败");
         } else if (!strcmp(action, "stop")) {
             s->restart = 0;
@@ -293,7 +297,7 @@ static void handle_command(int fd)
             reply(fd, "OK 已停止");
         } else if (!strcmp(action, "restart")) {
             stop_service(s);
-            s->restart = 2;
+            s->restart = s->restart_cfg;
             reply(fd, spawn_service(s) == 0 ? "OK 已重启" : "ERR 重启失败");
         } else {
             reply(fd, "ERR 未知命令");
