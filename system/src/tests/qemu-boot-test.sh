@@ -72,6 +72,11 @@ last_slot=a
 EOF
 mcopy -i "$WORK/esp.img" "$WORK/proloader.conf" ::/proloader/proloader.conf
 mcopy -i "$WORK/esp.img" "$WORK/slotstate" ::/proloader/slotstate
+if [ "${UNLOCK:-0}" = 1 ]; then
+    printf 'unlocked=1\nepoch=%s\ndevice=TEST-DEVICE\nuser=tester\n' "$(date +%s)" \
+        > "$WORK/unlock"
+    mcopy -i "$WORK/esp.img" "$WORK/unlock" ::/proloader/unlock
+fi
 
 # ---------- 系统分区 ----------
 SR="$WORK/sysroot"
@@ -89,6 +94,7 @@ echo "PROPEROS_INTEGRATION_OK"
 echo "slot=${PROPEROS_SLOT:-?}"
 echo "root=$(awk '$2=="/"{print $1}' /proc/mounts)"
 echo "data=$(awk '$2=="/data"{print $1}' /proc/mounts)"
+echo "unlocked=$(cat /run/properos/unlocked 2>/dev/null || echo 0)"
 [ -f /data/.first-boot ] && echo "firstboot_flag=yes"
 ls /data | head -5
 sync

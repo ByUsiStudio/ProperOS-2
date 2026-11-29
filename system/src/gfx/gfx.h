@@ -20,14 +20,14 @@
 
 #define C_WHITE      0xFFFFFF
 #define C_BLACK      0x000000
-#define C_BG         0xF5F6FA   /* 桌面浅底 */
+#define C_BG         0xF2FBF6   /* 淡绿浅底 */
 #define C_SURFACE    0xFFFFFF   /* 卡片 */
-#define C_PRIMARY    0x3E7BFF   /* 品牌主色（取自原桌面主题） */
-#define C_PRIMARY_D  0x2D63E0
-#define C_TEXT       0x1B1D22
-#define C_TEXT_2     0x60656F
-#define C_TEXT_3     0x9AA0AB
-#define C_LINE       0xE6E9EF
+#define C_PRIMARY    0x6FCF97   /* 淡绿主色 */
+#define C_PRIMARY_D  0x4CAF50
+#define C_TEXT       0x17301F
+#define C_TEXT_2     0x55705F
+#define C_TEXT_3     0x8AA79A
+#define C_LINE       0xDDEFE4
 #define C_DANGER     0xE5484D
 #define C_OK         0x2FA84F
 #define C_WARN       0xE8A33D

@@ -1,0 +1,137 @@
+# ProLoader 解锁、sudo 门禁、云端账户与原生 .ppkg
+
+本轮交付把「安全开关 + 账户/商店后端 + 系统应用原生化」串成一条完整链路。
+
+## 1. ProLoader 解锁
+
+### 1.1 命令
+
+安装后的系统提供 `/usr/bin/proloader`：
+
+```bash
+proloader                # 打开图形解锁窗口（无图形环境自动回退终端）
+proloader unlock --no-gui
+proloader status         # 0=已解锁，1=未解锁
+proloader device-id      # A1B2-C3D4-E5F6-7890
+proloader --server https://yunserverapi.properos.cn unlock
+```
+
+图形窗口用 gfx + ui 软键盘自绘（Wayland 会话里是窗口，否则 fbdev），
+显示设备码、密钥输入框、取消/解锁按钮；键盘也能输入（Esc 取消、回车确认）。
+提交后由 `curl` 调用 `POST {server}/api/v1/unlock/verify`（表单
+`device_id` + `key`），成功才写 `/boot/efi/proloader/unlock`。
+
+服务器地址读取顺序：`--server` > `PROPEROS_UNLOCK_SERVER` >
+`/etc/properos/unlock.conf` 的 `server=` > 官方默认。
+
+### 1.2 解锁文件与开机红色警告
+
+`/boot/efi/proloader/unlock`（ESP，0600）内容：
+
+```text
+unlocked=1
+epoch=1790000000
+device=A1B2-C3D4-E5F6-7890
+key_id=PR-****-****-****-ABCD
+user=alice
+```
+
+ProLoader 首阶段检测到该文件时：
+
+- 串口/控制台打印 **ANSI 红色** 警告（`\x1b[1;31m`）：ProLoader 已解锁、
+  系统可能不再安全；
+- 通过 `PROPEROS_UNLOCKED=1` 传给 StBoot；
+- StBoot 在 `switch_root` 前写 `/run/properos/unlocked`（root:root 0644），
+  该标记随 `/run` 进入新根，供 sudo 门禁读取。
+
+QEMU 实测：解锁镜像启动时日志出现红色警告块，init 读到
+`unlocked=1`；未解锁镜像没有该标记。
+
+## 2. sudo 门禁
+
+- 构建时把真实 `sudo` 通过 `dpkg-divert` 改名为 `/usr/bin/sudo.real`，
+  安装 `/usr/bin/sudo` 为 setuid 包装器（`system/src/sudo-gate/sudo_gate.c`）。
+- 包装器只检查 `/run/properos/unlocked` 是否为 `1`：未解锁直接拒绝并提示
+  `proloader unlock`；已解锁 `exec /usr/bin/sudo.real`。
+- 普通用户无法伪造该文件（`/run` 由 root 拥有，标记由引导链写入）。
+
+实测：
+
+```text
+REAL_SUDO_OK   (unlocked_rc=0)
+sudo: ProLoader is locked.  (locked_rc=1)
+```
+
+## 3. 安装时强制普通账户
+
+- 图形安装器「账户与设备」页改为：设备名称、管理员账户、账户密码；
+  root 使用空密码，日常用普通账户登录。
+- 文本安装器同样强制：用户名 3-32 位、小写字母开头、仅 `a-z0-9_-`，
+  密码至少 8 位；自动安装必须提供 `--user` / `--user-password`
+  （或内核参数 `properos.user=` / `properos.userpass=`）。
+- 安装时创建用户并加入 `sudo,properapps` 组。
+
+## 4. 只允许应用商店签名软件
+
+- `.ppkg`：`ppkg install` 必须有包内 `SIGNATURE`（对 `FILES` 的 SHA-256
+  签名），公钥固定为 `/etc/properos/keys/store.pub`。
+- `.papp`：必须有旁文件 `<包名>.sig`（对整包的签名）。
+- 缺失签名、缺少公钥、校验失败一律拒绝；开发测试可设
+  `PROPEROS_DEV_ALLOW_UNSIGNED=1`。
+- 构建时用 `tools/store-keygen.sh` 生成 RSA-3072 密钥对，安装公钥：
+  `STORE_PUB=<store.pub>` 或放到 `$WORK/keys/store.pub`。
+  `ppkg-app.py --key <store.key>` 可直接给应用包签名。
+
+实测：签名包安装/校验通过，未签名包被拒绝。
+
+## 5. Python 后端（yunserverapi）
+
+目录 `system/server/`，仅标准库，监听 `0.0.0.0:9790`：
+
+- 公共 API：`/health`、注册/登录、`/api/v1/unlock/request|verify`、
+  应用商店包列表/下载。
+- 管理后台 **仅** `/ht_admin`；其他路径 302 到 `https://www.properos.cn`。
+- 首次启动生成临时管理密钥并在 stdout 打印横幅；临时密钥登录后强制进入
+  `/ht_admin/change-key` 改密，改密前其他后台页面全部重定向。
+- 后台相对布局 + 淡绿配色，包含仪表盘、用户、解锁密钥、应用包。
+- 接口 `/api/*` 带 CORS（默认 `*`，可用 `PROPEROS_CORS_ORIGIN` 收紧）。
+- 账户可对接 `docs.cdifit.com`：`CDIFIT_MODE=proxy` +
+  `CDIFIT_API_BASE/CLIENT_ID/CLIENT_SECRET`，本地只存镜像用户，不保存
+  第三方密码。详见 `system/server/README.md`。
+
+启动：
+
+```bash
+cd system/server
+python3 app.py            # 0.0.0.0:9790，首次会打印临时密钥
+python3 test_server.py    # 36 项测试
+```
+
+## 6. 官网账户入口
+
+- 新增 `system/site/account.html` + `assets/account.js`，导航栏「账户」。
+- 登录/注册直接调用 `https://yunserverapi.properos.cn`，登录后可获取
+  ProLoader 解锁密钥（设备码 + 一次性密钥）。
+- 静态导出脚本会一并复制账户页与脚本。
+
+## 7. 系统应用原生化（.ppkg / 无 JSON UI）
+
+- `properos-app` 支持 `manifest.json` 的 `runtime: "native"`：直接 exec
+  包内 ELF（`binary`/`entry`），不再解析 JSON UI；ZIP 包暂不支持原生。
+- `ppkg-app.py` 会把 `binary` 对应文件以 0755 打进 payload。
+- 新增示例 `system/apps-native/welcome/`（纯 C + gfx 绘制），
+  构建/打包脚本 `system/build/arch/arm64/25-native-apps.sh`。
+- 系统配色改为淡绿/淡蓝（gfx 主题、安装器、11 个应用 manifest 主色）。
+
+实测：`properos-app /opt/.../welcome-native` 正确执行原生 ELF；
+打包后 `bin/welcome` 权限为 0755。
+
+## 8. 仍待完成
+
+1. 其余 10 个系统应用（设置、文件、时钟等）的 UI 仍需从 JSON 迁移到
+   原生 C；本轮已打通运行时、打包、示例与配色。
+2. `docs.cdifit.com` 的真实接口字段/鉴权方式需要对方文档或联调凭据；
+   适配层已做成路径与字段可配置并带超时/错误映射。
+3. sudo 门禁依赖构建时 divert；已有系统升级时需要在打包脚本里重复执行。
+4. 解锁命令的服务器联调需要可用的 `yunserverapi` 与测试密钥；本轮验证了
+   服务器 API、命令编译/`device-id`/`status`、QEMU 解锁状态与红色警告。

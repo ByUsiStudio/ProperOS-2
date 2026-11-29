@@ -24,6 +24,9 @@ esac
 DISK=""
 HOSTNAME_T="properos"
 ROOT_PASS=""
+# 强制创建一个普通账户（管理员组用户），不允许空
+USER_NAME=""
+USER_PASS=""
 AUTO=0
 FORCE=0
 TTY_UI=0
@@ -283,6 +286,37 @@ copy_system() {
 
 # ---------------- 配置 ----------------
 
+valid_username() {
+    case "$1" in
+        [a-z]*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *[!a-z0-9_-]*) return 1 ;;
+    esac
+    [ ${#1} -ge 3 ] && [ ${#1} -le 32 ]
+}
+
+setup_user() {
+    if ! valid_username "$USER_NAME"; then
+        die "用户名不合法：$USER_NAME（3-32 位，小写字母开头，仅 a-z0-9_-）"
+    fi
+    [ ${#USER_PASS} -ge 8 ] || die "普通账户密码至少 8 位"
+
+    if ! chroot "$MNT" getent group properapps >/dev/null 2>&1; then
+        chroot "$MNT" groupadd -g 10000 properapps >/dev/null 2>&1 || true
+    fi
+    if chroot "$MNT" id -u "$USER_NAME" >/dev/null 2>&1; then
+        die "目标系统已存在用户 $USER_NAME"
+    fi
+    chroot "$MNT" useradd -m -s /bin/bash -G sudo,properapps "$USER_NAME" \
+        || die "创建普通账户失败"
+    printf '%s:%s\n' "$USER_NAME" "$USER_PASS" | chroot "$MNT" chpasswd \
+        || die "设置普通账户密码失败"
+    chroot "$MNT" passwd -u "$USER_NAME" >/dev/null 2>&1 || true
+    log "created normal user: $USER_NAME"
+}
+
 setup_identity() {
     echo "$HOSTNAME_T" > "$MNT/etc/hostname"
     cat > "$MNT/etc/hosts" <<EOF
@@ -525,6 +559,9 @@ do_install() {
     require_tools
     [ -n "$DISK" ] || die "No target disk"
     [ -b "$DISK" ] || die "Not a block device: $DISK"
+    # 普通账户是强制项：无人值守也必须提供
+    valid_username "$USER_NAME" || die "必须提供普通账户 --user（3-32 位，小写字母开头）"
+    [ ${#USER_PASS} -ge 8 ] || die "必须提供普通账户密码 --user-password（至少 8 位）"
     # 必须是整盘，不能是分区：sgdisk/parted 会把分区表写到分区里
     local dtype
     dtype=$(lsblk -dno TYPE "$DISK" 2>/dev/null || true)
@@ -561,6 +598,7 @@ do_install() {
     gauge 65 "正在配置系统"
     setup_identity
     setup_root
+    setup_user
     setup_fstab
     setup_services
 
@@ -606,7 +644,27 @@ wizard() {
     HOSTNAME_T=$(ui_input "Hostname" "Enter a hostname for this device:" 12 70 "$HOSTNAME_T") || exit 1
     HOSTNAME_T=${HOSTNAME_T:-properos}
 
-    local p1 p2
+    # 强制创建普通账户（ProperOS 不再允许只有 root）
+    local u1 u2 p1 p2
+    while :; do
+        u1=$(ui_input "User account" \
+            "Create the administrator account for this device.\n\nUsername: 3-32 chars, lowercase letter first, a-z 0-9 _ -" \
+            12 74 "$USER_NAME") || exit 1
+        USER_NAME="${u1:-properos}"
+        if valid_username "$USER_NAME"; then break; fi
+        ui_msg "Invalid username" "Username must start with a lowercase letter and contain only a-z 0-9 _ - (3-32 chars)." 10 70
+    done
+    while :; do
+        p1=$(ui_password "User password" "Set the password for $USER_NAME (at least 8 characters)." 12 74) || exit 1
+        if [ ${#p1} -lt 8 ]; then
+            ui_msg "Password too short" "The password must be at least 8 characters." 10 60
+            continue
+        fi
+        p2=$(ui_password "Confirm password" "Re-enter the password for $USER_NAME:" 12 74) || exit 1
+        [ "$p1" = "$p2" ] || { ui_msg "Mismatch" "Passwords do not match. Please try again." 10 60; continue; }
+        USER_PASS="$p1"
+        break
+    done
     while :; do
         p1=$(ui_password "Root password" "Enter a password for the root account.\n\nLeave empty to install WITHOUT a password (auto-login on tty1)." 14 74) || exit 1
         if [ -z "$p1" ]; then
@@ -624,7 +682,7 @@ wizard() {
     [ -n "$ROOT_PASS" ] && pwdesc="(set)"
 
     ui_yesno "Ready to install" \
-        "Device       : $DISK\nArchitecture : $ARCH\nHostname     : $HOSTNAME_T\nRoot password: $pwdesc\n\nPartitions:\n  ESP      256 MiB (FAT32, /boot/efi)\n  System   $([ "$ARCH" = arm64 ] && echo '4 GiB' || echo '4 GiB')  (ext4, /)\n  Data     remaining (ext4, /data)\n\nStart installation?" 18 74 || exit 1
+        "Device       : $DISK\nArchitecture : $ARCH\nHostname     : $HOSTNAME_T\nUser account : $USER_NAME (sudo)\nRoot password: $pwdesc\n\nPartitions:\n  ESP      256 MiB (FAT32, /boot/efi)\n  System   4 GiB (ext4, /)\n  Data     remaining (ext4, /data)\n\nStart installation?" 20 74 || exit 1
 
     do_install
     ui_msg "Finished" "Installation finished successfully.\n\nYou can now remove the installation media and restart the device." 12 70
@@ -643,6 +701,8 @@ for arg in $(cat /proc/cmdline 2>/dev/null); do
         properos.hostname=*)    HOSTNAME_T="${arg#*=}" ;;
         properos.password=*)    ROOT_PASS="${arg#*=}" ;;
         properos.blankpass=1)   ROOT_PASS="" ;;
+        properos.user=*)        USER_NAME="${arg#*=}" ;;
+        properos.userpass=*)    USER_PASS="${arg#*=}" ;;
     esac
 done
 
@@ -652,6 +712,8 @@ while [ $# -gt 0 ]; do
         --hostname) [ $# -ge 2 ] || die "--hostname requires an argument"; HOSTNAME_T="$2"; shift 2 ;;
         --password) [ $# -ge 2 ] || die "--password requires an argument"; ROOT_PASS="$2"; shift 2 ;;
         --blank-password) ROOT_PASS=""; shift ;;
+        --user) [ $# -ge 2 ] || die "--user requires an argument"; USER_NAME="$2"; shift 2 ;;
+        --user-password) [ $# -ge 2 ] || die "--user-password requires an argument"; USER_PASS="$2"; shift 2 ;;
         --yes|-y) AUTO=1; shift ;;
         --force) FORCE=1; shift ;;
         --auto) AUTO=1; shift ;;
@@ -664,6 +726,8 @@ usage: properos-install [options]
   --disk <device>      target disk (implies unattended mode)
   --password <pass>    root password; omit to leave it empty
   --blank-password     explicitly install without a root password
+  --user <name>        required: normal account name (3-32, a-z0-9_-)
+  --user-password <p>  required: normal account password (>=8 chars)
   --hostname <name>    hostname (default: properos)
   --yes                skip confirmation
   --force              skip the confirmation dialog even in auto mode

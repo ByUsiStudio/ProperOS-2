@@ -2,6 +2,7 @@
 dist/
 build/out/
 src/tests/build/
+apps-native/*/bin/
 *.iso
 *.sha256
 *.img

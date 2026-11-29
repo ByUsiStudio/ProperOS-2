@@ -123,21 +123,28 @@ static int verify_payload(const char *dir, int verbose)
 /* 可选签名校验：openssl dgst -sha256 -verify <pub> -signature SIG FILES */
 static int verify_signature(const char *dir)
 {
-    char sig[PATH_MAX_LEN], fl[PATH_MAX_LEN], pub[] = "/etc/properos/keys/ppkg.pub";
+    char sig[PATH_MAX_LEN], fl[PATH_MAX_LEN], pub[] = "/etc/properos/keys/store.pub";
     snprintf(sig, sizeof(sig), "%s/SIGNATURE", dir);
     snprintf(fl, sizeof(fl), "%s/FILES", dir);
 
+    /* 商店策略：安装必须来自官方应用商店（签名 + 系统内置公钥）。
+     * 开发/构建环境可用 PROPEROS_DEV_ALLOW_UNSIGNED=1 临时放行。 */
+    int dev_unsigned = parse_bool(getenv("PROPEROS_DEV_ALLOW_UNSIGNED"), 0);
     if (!file_exists(sig)) {
-        warn("包未签名（发布版应签名）");
-        return 0;
+        if (dev_unsigned) {
+            warn("开发模式：允许未签名包");
+            return 0;
+        }
+        err("包未签名：只允许安装应用商店提供的签名软件");
+        return -1;
     }
     if (!file_exists(pub)) {
-        warn("存在签名但系统无公钥 %s，跳过", pub);
-        return 0;
+        err("系统未配置应用商店公钥 %s，拒绝安装", pub);
+        return -1;
     }
     if (!file_exists("/usr/bin/openssl")) {
-        warn("未安装 openssl，无法校验签名");
-        return 0;
+        err("缺少 openssl，无法校验应用商店签名");
+        return -1;
     }
     char *argv[] = { "openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig, fl, NULL };
     if (run_cmd_quiet(argv) != 0) { err("签名校验失败"); return -1; }

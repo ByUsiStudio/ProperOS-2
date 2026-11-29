@@ -90,12 +90,17 @@ def desktop_entry(man, name):
     ) % (title, title, summary, summary, icon, target, category, aid, name)
 
 
+EXECUTABLE = set()   # collect_payload 标记需要在 payload 里保留 0755 的文件
+
+
 def collect_payload(apps_dir, names):
-    """返回 {payload 内路径: bytes}"""
+    """返回 {payload 内路径: bytes}；原生应用的可执行文件记录到 EXECUTABLE"""
     out = {}
     for name in names:
         root = os.path.join(apps_dir, name)
         man = read_json(os.path.join(root, "manifest.json"))
+        native = man.get("runtime") == "native"
+        bindir = (man.get("binary") or man.get("entry") or "bin/app").lstrip("./")
         for dirpath, _dirs, files in os.walk(root):
             for f in sorted(files):
                 full = os.path.join(dirpath, f)
@@ -103,6 +108,8 @@ def collect_payload(apps_dir, names):
                 dst = "%s/%s/%s" % (APP_PREFIX, name, rel)
                 with open(full, "rb") as fh:
                     out[dst] = fh.read()
+                if native and rel == bindir:
+                    EXECUTABLE.add(dst)
         out["%s/properos-%s.desktop" % (DESKTOP_DIR, name)] = desktop_entry(man, name).encode()
     return out
 
@@ -152,7 +159,7 @@ def make_package(out, pkg_name, version, description, payload, depends, key=None
         if sig:
             add_bytes(tar, "SIGNATURE", sig)
         for path in sorted(payload):
-            mode = 0o755 if path.endswith((".sh", ".py")) else 0o644
+            mode = 0o755 if (path in EXECUTABLE or path.endswith((".sh", ".py"))) else 0o644
             add_bytes(tar, "payload" + path, payload[path], mode)
     return out
 

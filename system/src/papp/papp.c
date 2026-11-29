@@ -110,6 +110,32 @@ static int do_install(const char *pkg)
     if (kv_load(&kv, mpath) < 0) { err("包内缺少 manifest.conf"); goto out; }
     have_kv = 1;
 
+    /* 商店策略：只安装应用商店签名过的 .papp（旁文件 .sig，SHA-256 签名） */
+    char sigpath[PATH_MAX_LEN];
+    snprintf(sigpath, sizeof(sigpath), "%s.sig", pkg);
+    int dev_unsigned = parse_bool(getenv("PROPEROS_DEV_ALLOW_UNSIGNED"), 0);
+    if (!file_exists(sigpath)) {
+        if (!dev_unsigned) {
+            err("应用包未签名：只允许安装应用商店提供的软件");
+            goto out;
+        }
+        warn("开发模式：允许未签名应用包");
+    } else if (!file_exists("/etc/properos/keys/store.pub")) {
+        err("系统未配置应用商店公钥，拒绝安装");
+        goto out;
+    } else if (!file_exists("/usr/bin/openssl")) {
+        err("缺少 openssl，无法校验应用商店签名");
+        goto out;
+    } else {
+        char *vargv[] = { "openssl", "dgst", "-sha256", "-verify",
+                          "/etc/properos/keys/store.pub", "-signature", sigpath,
+                          (char *)pkg, NULL };
+        if (run_cmd_quiet(vargv) != 0) {
+            err("应用包签名校验失败");
+            goto out;
+        }
+    }
+
     const char *id = kv_get(&kv, "id", NULL);
     const char *name = kv_get(&kv, "name", id);
     const char *version = kv_get(&kv, "version", "0");

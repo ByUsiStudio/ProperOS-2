@@ -35,14 +35,14 @@
 /* ---------------- Ubuntu 色板 ---------------- */
 #define C_AU        0x2C001E
 #define C_AU_L      0x4A0B2E
-#define C_ORANGE    0xE95420
-#define C_ORANGE_D  0xC74312
+#define C_ORANGE    0x2E9E6B   /* 淡绿主色 */
+#define C_ORANGE_D  0x237A52
 #define C_UB_TEXT   0x232323
 #define C_UB_SUB    0x616161
 #define C_UB_MUTE   0x8F8F8F
 #define C_UB_LINE   0xE2E2E2
 #define C_UB_SIDE   0xF7F5F5
-#define C_UB_SEL    0xFFF3ED
+#define C_UB_SEL    0xEAF7EF
 
 /* 字号 */
 #define FS_TITLE 40
@@ -75,6 +75,8 @@ typedef struct {
     int ndisks;
     int sel;
     char hostname[64];
+    char user[64];
+    char userpass[64];
     char pass[64];
     int no_password;
     int focus;
@@ -94,6 +96,20 @@ typedef struct {
 
 static inst_t I;
 static volatile sig_atomic_t g_quit;
+
+/* 与 install.sh 的 valid_username() 保持一致 */
+static int valid_username(const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (n < 3 || n > 32) return 0;
+    if (!(s[0] >= 'a' && s[0] <= 'z')) return 0;
+    for (size_t i = 1; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
 
 static void take_display(void) { gfx_console_grab(7); }
 static void release_display(void) { gfx_console_release(); }
@@ -211,6 +227,10 @@ static void start_install(inst_t *it)
         argv[a++] = it->disks[it->sel].dev;
         argv[a++] = "--hostname";
         argv[a++] = it->hostname[0] ? it->hostname : "properos";
+        argv[a++] = "--user";
+        argv[a++] = it->user;
+        argv[a++] = "--user-password";
+        argv[a++] = it->userpass;
         if (it->no_password || !it->pass[0]) argv[a++] = "--blank-password";
         else { argv[a++] = "--password"; argv[a++] = it->pass; }
         argv[a++] = "--yes";
@@ -791,15 +811,15 @@ static void page_config(inst_t *it)
         I.ui.tap_pending = 0;
     }
 
-    int y0 = chrome("账户与设备", "设置设备名称与 root 账户", 2);
+    int y0 = chrome("账户与设备", "创建管理员账户并设置设备名称", 2);
     int compact = !f.wide && f.wh < 1100;
-    int ih = compact ? 60 : 52;
-    int gap = compact ? 26 : 22;
+    int ih = compact ? 54 : 50;
+    int gap = compact ? 14 : 18;
 
     int y = y0;
     if (!f.wide) {
-        int block = (FS_BODY + 6 + ih + gap) * 2 + 22 + 20;
-        int avail = (f.foot_y - 110) - y0;
+        int block = (FS_BODY + 6 + ih + gap) * 3;
+        int avail = (f.foot_y - 120) - y0;
         if (avail > block) y = y0 + (avail - block) / 2;
     }
 
@@ -810,28 +830,36 @@ static void page_config(inst_t *it)
                  "例如 properos", 0)) {
         it->focus = 0;
         it->kb_open = 1;
+        it->err[0] = '\0';
     }
     y += ih + gap;
 
-    gfx_text_px(&I.g, f.cx, y, "root 密码", C_UB_TEXT, FS_BODY);
-    gfx_text_right_px(&I.g, f.cx + f.cw, y + 2, "可留空", C_UB_MUTE, FS_TINY);
+    gfx_text_px(&I.g, f.cx, y, "管理员账户", C_UB_TEXT, FS_BODY);
+    gfx_text_right_px(&I.g, f.cx + f.cw, y + 2, "必填 · 小写字母开头", C_UB_MUTE, FS_TINY);
     y += FS_BODY + 6;
-    if (ub_input(2, f.cx, y, f.cw, ih, it->pass, sizeof(it->pass),
-                 it->no_password ? "已选择不设置密码" : "输入密码", 1)) {
+    if (ub_input(2, f.cx, y, f.cw, ih, it->user, sizeof(it->user),
+                 "例如 properos", 0)) {
         it->focus = 1;
         it->kb_open = 1;
+        it->err[0] = '\0';
     }
-    y += ih + (compact ? 14 : 20);
+    y += ih + gap;
 
-    int chk = 22;
-    ub_checkbox(f.cx, y + 2, it->no_password, chk);
-    gfx_text_px(&I.g, f.cx + chk + 14, y - 2, "不设置 root 密码，开机直接进入桌面",
-                C_UB_TEXT, FS_BODY);
-    if (ui_hit(&I.ui, f.cx - 6, y - 6, f.cw, chk + 16)) {
-        it->no_password = !it->no_password;
-        if (it->no_password) it->pass[0] = '\0';
+    gfx_text_px(&I.g, f.cx, y, "账户密码", C_UB_TEXT, FS_BODY);
+    gfx_text_right_px(&I.g, f.cx + f.cw, y + 2, "至少 8 位", C_UB_MUTE, FS_TINY);
+    y += FS_BODY + 6;
+    if (ub_input(3, f.cx, y, f.cw, ih, it->userpass, sizeof(it->userpass),
+                 "输入密码", 1)) {
+        it->focus = 2;
+        it->kb_open = 1;
+        it->err[0] = '\0';
     }
-    y += chk + 20;
+    y += ih + 10;
+
+    if (it->err[0]) {
+        gfx_text_wrap_px(&I.g, f.cx, y, f.cw, it->err, C_DANGER, FS_TINY, 4);
+        y += FS_TINY * 2 + 8;
+    }
 
     int avail_n = f.foot_y - 6 - y;
     if (avail_n >= 64) {
@@ -841,8 +869,8 @@ static void page_config(inst_t *it)
         gfx_round(&I.g, f.cx, ny, f.cw, note_h, 7, 0xFAF7F5);
         gfx_fill(&I.g, f.cx, ny + 10, 3, note_h - 20, C_ORANGE);
         gfx_text_wrap_px(&I.g, f.cx + 18, ny + (note_h - FS_TINY * 2) / 2 - 2, f.cw - 36,
-                         "密码仅用于本地终端登录。留空时系统启动后直接进入桌面，"
-                         "之后可在设置中补设。", C_UB_SUB, FS_TINY, 6);
+                         "必须创建普通管理员账户；root 使用空密码，日常请用该账户登录，"
+                         "sudo 仅在 ProLoader 解锁后可用。", C_UB_SUB, FS_TINY, 6);
     }
 
     if (it->kb_open) {
@@ -852,10 +880,11 @@ static void page_config(inst_t *it)
         gfx_round(&I.g, 0, ky, I.g.w, kh + 20, 20, 0xF2F2F2);
         gfx_fill(&I.g, 0, ky + kh - 20, I.g.w, 40, 0xF2F2F2);
         gfx_round(&I.g, I.g.w / 2 - 20, ky + 9, 40, 4, 2, 0xC2C2C2);
-        char *target = it->focus == 0 ? it->hostname : it->pass;
-        int cap = it->focus == 0 ? (int)sizeof(it->hostname) : (int)sizeof(it->pass);
-        if (it->no_password && it->focus == 1) { /* 不设置密码时不输入 */ }
-        else if (ui_keyboard(&I.ui, 8, ky + 24, I.g.w - 16, kh - 32, target, cap)) {
+        char *target = it->focus == 0 ? it->hostname
+                     : it->focus == 1 ? it->user : it->userpass;
+        int cap = it->focus == 0 ? (int)sizeof(it->hostname)
+                : it->focus == 1 ? (int)sizeof(it->user) : (int)sizeof(it->userpass);
+        if (ui_keyboard(&I.ui, 8, ky + 24, I.g.w - 16, kh - 32, target, cap)) {
             it->kb_open = 0;
         }
         return;
@@ -864,7 +893,15 @@ static void page_config(inst_t *it)
     int nw = ub_btn_w("继续", 56);
     if (ub_next(&f, "继续")) {
         if (!it->hostname[0]) snprintf(it->hostname, sizeof(it->hostname), "properos");
-        it->page = PG_CONFIRM;
+        if (!valid_username(it->user)) {
+            snprintf(it->err, sizeof(it->err),
+                     "请填写管理员账户：3-32 位，小写字母开头，仅 a-z 0-9 _ -");
+        } else if (strlen(it->userpass) < 8) {
+            snprintf(it->err, sizeof(it->err), "管理员密码至少 8 位");
+        } else {
+            it->err[0] = '\0';
+            it->page = PG_CONFIRM;
+        }
     }
     if (ub_back(&f, "上一步", nw)) it->page = PG_DISK;
 }
@@ -877,16 +914,18 @@ static void page_confirm(inst_t *it)
     char hs[32];
     human_size(it->disks[it->sel].bytes, hs, sizeof(hs));
 
-    const char *keys[5] = { "系统版本", "目标磁盘", "磁盘容量", "设备名称", "root 密码" };
-    char vals[5][160];
+    const char *keys[6] = { "系统版本", "目标磁盘", "磁盘容量", "设备名称",
+                            "管理员账户", "root 密码" };
+    char vals[6][160];
     snprintf(vals[0], sizeof(vals[0]), "ProperOS 25.0.0 · ARM64");
     snprintf(vals[1], sizeof(vals[1]), "%s", it->disks[it->sel].dev);
     snprintf(vals[2], sizeof(vals[2]), "%s · %s", hs, it->disks[it->sel].model);
     snprintf(vals[3], sizeof(vals[3]), "%s", it->hostname[0] ? it->hostname : "properos");
-    snprintf(vals[4], sizeof(vals[4]), "%s",
-             (it->no_password || !it->pass[0]) ? "不设置（自动登录）" : "已设置");
+    snprintf(vals[4], sizeof(vals[4]), "%s（sudo）", it->user);
+    snprintf(vals[5], sizeof(vals[5]), "%s",
+             (it->no_password || !it->pass[0]) ? "空（自动登录）" : "已设置");
 
-    int rows = 5;
+    int rows = 6;
     int row_h = (f.foot_y - 110 - y) / rows;     /* 竖屏自动撑开到 84 px */
     if (row_h > 84) row_h = 84;
     if (row_h < 42) row_h = 42;
@@ -1088,6 +1127,7 @@ int main(int argc, char **argv)
     I.pfd = -1;
     I.child = -1;
     snprintf(I.hostname, sizeof(I.hostname), "properos");
+    I.no_password = 1;          /* 普通账户是唯一登录入口，root 默认空密码 */
 
     if (rpath) {
         scan_disks(&I);

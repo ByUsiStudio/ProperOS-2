@@ -71,6 +71,8 @@ typedef struct {
 
     char id[96], name[80], icon[40], entry[96], developer[96], summary[160];
     char dir[256];
+    int native;                 /* manifest.runtime == "native"：直接执行包内 ELF */
+    char native_path[320];
     uint32_t color;
     int allow_run, allow_url;
 
@@ -1808,6 +1810,20 @@ static int load_package(app_t *a, const char *path)
         a->man = json_parse(txt);
         free(txt);
         if (!a->man) return -1;
+
+        /* 原生 .ppkg：manifest.runtime=native，直接 exec 包内二进制，不再解析 JSON UI */
+        if (!strcmp(json_str(json_get(a->man, "runtime"), ""), "native")) {
+            const char *bin = json_str(json_get(a->man, "binary"),
+                                       json_str(json_get(a->man, "entry"), "bin/app"));
+            if (!valid_rel_path(bin)) {
+                fprintf(stderr, "原生应用的可执行文件路径非法: %s\n", bin);
+                return -1;
+            }
+            snprintf(a->native_path, sizeof(a->native_path), "%s/%s", path, bin);
+            a->native = 1;
+            return 0;
+        }
+
         snprintf(a->entry, sizeof(a->entry), "%s",
                  json_str(json_get(a->man, "entry"), "ui/main.json"));
         /* entry 必须是包内相对路径，不能借 ../ 读出包目录 */
@@ -1827,6 +1843,10 @@ static int load_package(app_t *a, const char *path)
         a->man = json_parse((char *)out);
         free(out);
         if (!a->man) return -1;
+        if (!strcmp(json_str(json_get(a->man, "runtime"), ""), "native")) {
+            fprintf(stderr, "原生应用请使用目录形式的 .ppkg（不支持 ZIP 内直接执行）\n");
+            return -1;
+        }
 
         snprintf(a->entry, sizeof(a->entry), "%s",
                  json_str(json_get(a->man, "entry"), "ui/main.json"));
@@ -1909,6 +1929,12 @@ int main(int argc, char **argv)
     A.focus_id = -1;
     if (load_package(&A, pkg) != 0) {
         fprintf(stderr, "无法加载应用包：%s\n", pkg);
+        return 1;
+    }
+    if (A.native) {
+        setenv("PROPEROS_APP_ID", json_str(json_get(A.man, "id"), "native"), 1);
+        execl(A.native_path, A.native_path, (char *)NULL);
+        fprintf(stderr, "无法执行原生应用 %s: %s\n", A.native_path, strerror(errno));
         return 1;
     }
     state_load(&A);

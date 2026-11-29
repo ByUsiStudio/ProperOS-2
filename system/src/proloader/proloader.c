@@ -392,6 +392,20 @@ static int boot_main(void)
 
     load_config();
 
+    /* ProLoader 解锁状态：解锁后必须用红色醒目提示系统不再安全 */
+    int unlocked = access(ESP_MNT "/proloader/unlock", F_OK) == 0;
+    if (unlocked) {
+        printf("\033[1;31m");
+        printf("  ############################################################\n");
+        printf("  #  WARNING: ProLoader is UNLOCKED                          #\n");
+        printf("  #  System security can no longer be guaranteed.            #\n");
+        printf("  #  ProLoader 已解锁，系统可能不再安全。                    #\n");
+        printf("  ############################################################\n");
+        printf("\033[0m");
+        fflush(stdout);
+        setenv("PROPEROS_UNLOCKED", "1", 1);
+    }
+
     /* 槽选择：命令行 > 活动槽；失败则回滚 */
     char requested[8] = "";
     cmdline_get("properos.slot", requested, sizeof(requested));

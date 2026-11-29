@@ -38,7 +38,9 @@
 | `installer/` | 安装脚本（分区/格式化/拷贝，供图形前端调用）、live init、文本向导兜底 |
 | `build/` | 可复现构建脚本，`build/arch/arm64/*.sh` 五步出镜像 |
 | `overlay/` | 系统根叠加层：systemd 单元、网络/时区/firstboot、EFI 引导器 |
-| `tools/` | 字体烘焙（`gen_font.py`）、应用打包（`ppkg-app.py`）、Secure Boot MOK 登记（`mok-enroll.sh`）、源码打包 |
+| `tools/` | 字体烘焙（`gen_font.py`）、应用打包（`ppkg-app.py`）、商店签名密钥（`store-keygen.sh`）、Secure Boot MOK 登记（`mok-enroll.sh`）、源码打包 |
+| `server/` | Python 后端：注册/登录、ProLoader 解锁密钥、应用商店、`/ht_admin` 管理后台（0.0.0.0:9790） |
+| `apps-native/` | 原生 `.ppkg` 应用（C + gfx，无 JSON UI）示例与迁移模板 |
 | `docs/` | 架构、构建、验证记录、设备移植，以及 `screenshots/` 实机截图 |
 | `site/` | 官网源码（纯静态 HTML/CSS/JS，无外部依赖、无构建步骤） |
 
@@ -59,6 +61,10 @@ python3 -m http.server 8848
 ```
 
 页面结构：首屏、六项特性、五层架构、六帧安装向导、八个应用截图、三个下载入口、三条上手路径、已知限制。图片为 WebP，总计约 300 KB；字体走系统栈，离线环境不会白屏。
+
+官网新增 `account.html` 账户入口，登录/注册调用 `yunserverapi.properos.cn`；
+后端再由 `CDIFIT_MODE=proxy` 对接 `docs.cdifit.com` 账户 API。详见
+`docs/13-ProLoader解锁与云端账户.md` 与 `server/README.md`。
 
 ## 2. 架构分层
 
@@ -189,6 +195,10 @@ properos-app /opt/properos/apps/myapp           # 不装也能直接跑目录
 ## 7. 常用命令
 
 ```bash
+proloader status                 # ProLoader 解锁状态（0=已解锁）
+proloader device-id              # 设备码，用于换取官方解锁密钥
+proloader unlock                 # 图形弹窗输入官方注册服务器密钥
+
 properos-bootctl status          # A/B 槽状态
 properos-bootctl mark-good       # 标记本次启动成功（首启已自动执行）
 properos-bootctl rollback        # 回滚到另一槽
@@ -214,6 +224,10 @@ podman run --rm -p 8080:80 nginx:alpine
 
 ```bash
 # 依赖：gcc-aarch64-linux-gnu qemu-user-static debootstrap grub-efi-arm64-bin
+# 可选：生成应用商店签名密钥，并把公钥装进镜像
+bash tools/store-keygen.sh build/keys
+export STORE_PUB=$PWD/build/keys/store.pub
+
 sudo bash build/arch/arm64/all.sh
 ```
 

@@ -291,6 +291,17 @@ int main(int argc, char **argv)
 
     write_boot_status();
 
+    /* 把 ProLoader 解锁状态带到运行期（/run 会随 switch_root 进入新根）：
+     * sudo 门禁只信任这个由引导链写入、root 拥有的标记。 */
+    mkdir_p("/run/properos", 0755);
+    const char *unlocked = getenv("PROPEROS_UNLOCKED");
+    if (unlocked && !strcmp(unlocked, "1")) {
+        if (write_file("/run/properos/unlocked", "1", 1) == 0)
+            chmod("/run/properos/unlocked", 0644);
+    } else {
+        unlink("/run/properos/unlocked");
+    }
+
     /* 首启标记：供 properd 做一次性初始化 */
     char flag[PATH_MAX_LEN];
     snprintf(flag, sizeof(flag), "%s/%s/.first-boot", g_root, DATA_MNT);
