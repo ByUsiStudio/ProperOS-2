@@ -148,6 +148,12 @@ static void scan_disks(inst_t *it)
         it->ndisks++;
     }
     closedir(d);
+
+    /* 重新扫描后条目可能变少：夹取选择项并清掉过期条目，
+     * 否则确认页/安装命令会拿到已拔出的磁盘或全 0 结构。 */
+    if (it->sel < 0 || it->sel >= it->ndisks) it->sel = 0;
+    for (int i = it->ndisks; i < MAX_DISKS; i++)
+        memset(&it->disks[i], 0, sizeof(it->disks[i]));
 }
 
 static void human_size(unsigned long long b, char *out, size_t n)
@@ -171,13 +177,28 @@ static int secure_boot_state(void)
 
 /* ---------------- 安装子进程 ---------------- */
 
+/* 进度管道的半行缓存（见 feed_progress） */
+static char   g_pend[2048];
+static size_t g_pend_n;
+
 static void start_install(inst_t *it)
 {
+    if (it->ndisks <= 0 || it->sel < 0 || it->sel >= it->ndisks) {
+        snprintf(it->err, sizeof(it->err), "目标磁盘已失效，请返回重新选择磁盘。");
+        it->page = PG_ERROR;
+        return;
+    }
+
     int p[2];
     if (pipe(p) < 0) { snprintf(it->err, sizeof(it->err), "无法创建管道"); it->page = PG_ERROR; return; }
 
     pid_t pid = fork();
-    if (pid < 0) { snprintf(it->err, sizeof(it->err), "无法启动安装进程"); it->page = PG_ERROR; return; }
+    if (pid < 0) {
+        close(p[0]); close(p[1]);
+        snprintf(it->err, sizeof(it->err), "无法启动安装进程");
+        it->page = PG_ERROR;
+        return;
+    }
     if (pid == 0) {
         close(p[0]);
         dup2(p[1], STDOUT_FILENO);
@@ -201,6 +222,7 @@ static void start_install(inst_t *it)
     close(p[1]);
     it->child = pid;
     it->pfd = p[0];
+    g_pend_n = 0;
     fcntl(it->pfd, F_SETFL, O_NONBLOCK);
     it->pct = 0;
     it->started_at = (int64_t)time(NULL);
@@ -208,40 +230,74 @@ static void start_install(inst_t *it)
     it->page = PG_PROGRESS;
 }
 
+static void progress_line(inst_t *it, char *line)
+{
+    if (!strncmp(line, "##P ", 4)) {
+        int pct = atoi(line + 4);
+        char *bar = strchr(line + 4, '|');
+        if (pct >= 0 && pct <= 100) it->pct = pct;
+        if (bar) {
+            snprintf(it->step, sizeof(it->step), "%s", bar + 1);
+            snprintf(it->tail, sizeof(it->tail), "%s", bar + 1);
+            if (it->nlogs == 0 || strcmp(it->logs[it->nlogs - 1], bar + 1)) {
+                if (it->nlogs == 3) {
+                    memmove(it->logs[0], it->logs[1], sizeof(it->logs[0]) * 2);
+                    it->nlogs = 2;
+                }
+                snprintf(it->logs[it->nlogs], sizeof(it->logs[0]), "%s", bar + 1);
+                it->nlogs++;
+            }
+        }
+    } else if (!strncmp(line, "##L ", 4)) {
+        snprintf(it->tail, sizeof(it->tail), "%s", line + 4);
+    }
+}
+
+/* 管道按 read 分块到达，必须缓存半行；旧实现把半行当整行解析，
+ * 一次 read 边界就能让进度从 95% 跳回 9%。 */
+static void feed_progress(inst_t *it, const char *data, size_t n)
+{
+    while (n > 0) {
+        size_t space = sizeof(g_pend) - 1 - g_pend_n;
+        if (space == 0) {
+            g_pend[g_pend_n] = '\0';
+            progress_line(it, g_pend);
+            g_pend_n = 0;
+            space = sizeof(g_pend) - 1;
+        }
+        size_t take = n < space ? n : space;
+        memcpy(g_pend + g_pend_n, data, take);
+        g_pend_n += take;
+        data += take;
+        n -= take;
+
+        char *start = g_pend;
+        for (;;) {
+            char *nl = memchr(start, '\n', (size_t)(g_pend + g_pend_n - start));
+            if (!nl) break;
+            *nl = '\0';
+            progress_line(it, start);
+            start = nl + 1;
+        }
+        size_t remain = (size_t)(g_pend + g_pend_n - start);
+        memmove(g_pend, start, remain);
+        g_pend_n = remain;
+    }
+}
+
 static void poll_install(inst_t *it)
 {
     if (it->pfd < 0) return;
     char buf[1024];
     ssize_t n;
-    while ((n = read(it->pfd, buf, sizeof(buf) - 1)) > 0) {
-        buf[n] = '\0';
-        char *line = buf;
-        while (line && *line) {
-            char *nl = strchr(line, '\n');
-            if (nl) *nl = '\0';
-            if (!strncmp(line, "##P ", 4)) {
-                int pct = atoi(line + 4);
-                char *bar = strchr(line + 4, '|');
-                if (pct >= 0 && pct <= 100) it->pct = pct;
-                if (bar) {
-                    snprintf(it->step, sizeof(it->step), "%s", bar + 1);
-                    snprintf(it->tail, sizeof(it->tail), "%s", bar + 1);
-                    if (it->nlogs == 0 || strcmp(it->logs[it->nlogs - 1], bar + 1)) {
-                        if (it->nlogs == 3) {
-                            memmove(it->logs[0], it->logs[1], sizeof(it->logs[0]) * 2);
-                            it->nlogs = 2;
-                        }
-                        snprintf(it->logs[it->nlogs], sizeof(it->logs[0]), "%s", bar + 1);
-                        it->nlogs++;
-                    }
-                }
-            } else if (!strncmp(line, "##L ", 4)) {
-                snprintf(it->tail, sizeof(it->tail), "%s", line + 4);
-            }
-            line = nl ? nl + 1 : NULL;
-        }
-    }
+    while ((n = read(it->pfd, buf, sizeof(buf))) > 0)
+        feed_progress(it, buf, (size_t)n);
     if (n == 0) {
+        if (g_pend_n) {
+            g_pend[g_pend_n] = '\0';
+            progress_line(it, g_pend);
+            g_pend_n = 0;
+        }
         close(it->pfd);
         it->pfd = -1;
         int st = 0;
@@ -1078,9 +1134,10 @@ int main(int argc, char **argv)
         if (I.page == PG_PROGRESS) dirty = 1;
         if (n > 0) dirty = 1;
 
+        int draw_page = I.page;
         if (dirty) {
             ui_begin(&I.ui);
-            switch (I.page) {
+            switch (draw_page) {
             case PG_WELCOME:  page_welcome(&I); break;
             case PG_DISK:     page_disk(&I); break;
             case PG_CONFIG:   page_config(&I); break;
@@ -1091,7 +1148,9 @@ int main(int argc, char **argv)
             }
             gfx_flush(&I.g);
             ui_end(&I.ui);
-            dirty = 0;
+            /* page_progress 会在本帧绘制期间把 page 改成 PG_DONE/PG_ERROR，
+             * 此时必须再来一帧，否则界面停在 100% 进度条不再刷新。 */
+            dirty = (I.page != draw_page);
         }
     }
 
