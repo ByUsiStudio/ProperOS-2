@@ -70,8 +70,17 @@ footer a{color:var(--green);text-decoration:none}
       <button id="tabRegister" type="button">注册</button>
     </div>
 
+    <button id="cdifitLogin" class="primary hidden" type="button"
+            style="background:linear-gradient(135deg,#2e9e6b,#5b9bd5)">
+      使用 Cdifit 账户登录
+    </button>
+    <button id="goRegister" class="primary hidden" type="button"
+            style="background:#fff;color:var(--sub);border:1px solid var(--line)">
+      去 Cdifit 注册账户
+    </button>
+
     <form id="authForm" autocomplete="on">
-      <label for="username">用户名</label>
+      <label id="userLabel" for="username">用户名</label>
       <input id="username" name="username" autocomplete="username" required minlength="3"
              maxlength="32" placeholder="3-32 位，小写字母开头">
       <label for="password">密码</label>

@@ -95,23 +95,34 @@ sudo: ProLoader is locked.  (locked_rc=1)
   `/ht_admin/change-key` 改密，改密前其他后台页面全部重定向。
 - 后台相对布局 + 淡绿配色，包含仪表盘、用户、解锁密钥、应用包。
 - 接口 `/api/*` 带 CORS（默认 `*`，可用 `PROPEROS_CORS_ORIGIN` 收紧）。
-- 账户可对接 `docs.cdifit.com`：`CDIFIT_MODE=proxy` +
-  `CDIFIT_API_BASE/CLIENT_ID/CLIENT_SECRET`，本地只存镜像用户，不保存
-  第三方密码。详见 `system/server/README.md`。
+- 账户对接真实服务 **https://www.cdifit.cn**（Cloudreve v4，`4.19.1-pro`；
+  `docs.cdifit.com` 只是文档站）：`CDIFIT_MODE=proxy`，支持
+  `POST /api/v4/session/token` 邮箱密码登录、2FA、刷新令牌、
+  `/api/v4/session/oauth/userinfo`，以及 Cdifit OAuth 授权码流程
+  （`/session/authorize` → `/api/v4/session/oauth/token`）。Cloudreve 的
+  `code=40020/203/40026` 等错误会映射成明确的 HTTP 错误；站点开启 Turnstile
+  时服务端无法替用户过验证码，会引导改用 OAuth。
+- Cloudreve v4 没有公开注册 API，`CDIFIT_MODE=proxy` 时注册接口返回 501，
+  引导到 `https://www.cdifit.cn` 注册；本地只存镜像用户，不保存第三方密码。
+  OAuth 客户端 ID/密钥通过 `CDIFIT_CLIENT_ID` / `CDIFIT_CLIENT_SECRET` 提供。
+  详见 `system/server/README.md`。
 
 启动：
 
 ```bash
 cd system/server
 python3 app.py            # 0.0.0.0:9790，首次会打印临时密钥
-python3 test_server.py    # 36 项测试
+python3 test_server.py    # 36 项后端测试
+python3 test_cdifit.py    # 10 项 Cdifit 适配层测试（本地 mock）
 ```
 
 ## 6. 官网账户入口
 
 - 新增 `system/site/account.html` + `assets/account.js`，导航栏「账户」。
-- 登录/注册直接调用 `https://yunserverapi.properos.cn`，登录后可获取
-  ProLoader 解锁密钥（设备码 + 一次性密钥）。
+- 登录/注册直接调用 `https://yunserverapi.properos.cn`；检测到
+  `cdifit: true` 时显示「使用 Cdifit 账户登录」「去 Cdifit 注册账户」，
+  邮箱密码登录失败会提示改用 OAuth。登录后可获取 ProLoader 解锁密钥
+  （设备码 + 一次性密钥）。
 - 静态导出脚本会一并复制账户页与脚本。
 
 ## 7. 系统应用原生化（.ppkg / 无 JSON UI）
@@ -130,8 +141,10 @@ python3 test_server.py    # 36 项测试
 
 1. 其余 10 个系统应用（设置、文件、时钟等）的 UI 仍需从 JSON 迁移到
    原生 C；本轮已打通运行时、打包、示例与配色。
-2. `docs.cdifit.com` 的真实接口字段/鉴权方式需要对方文档或联调凭据；
-   适配层已做成路径与字段可配置并带超时/错误映射。
+2. Cdifit OAuth 需要在 Cdifit 管理端登记 ProperOS 的 client_id/secret 与回调
+   `https://yunserverapi.properos.cn/api/v1/cdifit/oauth/callback`；当前代码
+   已按 Cloudreve v4 文档实现，拿到凭据后即可联调。若站点开启 Turnstile，
+   密码登录必须走 OAuth。
 3. sudo 门禁依赖构建时 divert；已有系统升级时需要在打包脚本里重复执行。
 4. 解锁命令的服务器联调需要可用的 `yunserverapi` 与测试密钥；本轮验证了
    服务器 API、命令编译/`device-id`/`status`、QEMU 解锁状态与红色警告。

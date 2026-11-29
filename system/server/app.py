@@ -18,6 +18,7 @@ secrets / json / urllib / threading。
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,6 +44,56 @@ import db
 SERVICE = "properos-yun"
 VERSION = "1.0.0"
 PUBLIC_SITE = "https://www.properos.cn"
+ACCOUNT_URL = os.environ.get(
+    "PROPEROS_ACCOUNT_URL", "https://www.properos.cn/account.html"
+)
+OAUTH_STATES: dict = {}
+OAUTH_STATE_TTL = 600
+
+
+def _mirror_name(nickname: str, email: str) -> str:
+    """把 Cdifit 邮箱映射成本地唯一用户名。
+
+    不能只用昵称：两个 Cdifit 用户可能同名，会共用本地镜像账户。
+    这里以邮箱为唯一键并附加哈希后缀；昵称只用于界面展示。
+    """
+    del nickname  # 展示名不参与唯一键
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:8]
+    local = (email.split("@", 1)[0] or "cdifit").strip().lower()
+    clean = "".join(ch if (ch.isalnum() or ch in "_.-") else "_" for ch in local)
+    clean = clean.strip("._-")[:18] or "cdifit"
+    name = "%s_%s" % (clean, digest)
+    if not name[0].isalpha():
+        name = "cdifit_" + name
+    name = name[:32]
+    if not auth.valid_username(name):
+        name = "cdifit_" + hashlib.sha256(email.encode("utf-8")).hexdigest()[:16]
+    return name
+
+
+def _remember_state(state: str, redirect: str) -> None:
+    now = time.time()
+    for key in [k for k, (ts, _r) in OAUTH_STATES.items() if now - ts > OAUTH_STATE_TTL]:
+        OAUTH_STATES.pop(key, None)
+    OAUTH_STATES[state] = (now, redirect)
+
+
+def _take_state(state: str):
+    entry = OAUTH_STATES.pop(state, None)
+    if not entry:
+        return None
+    ts, redirect = entry
+    if time.time() - ts > OAUTH_STATE_TTL:
+        return None
+    return redirect
+
+
+def _safe_account_redirect(raw: str) -> str:
+    """只允许回跳官网账户页，避免被当成开放重定向。"""
+    allowed = {ACCOUNT_URL, PUBLIC_SITE, PUBLIC_SITE + "/"}
+    if raw in allowed or raw.startswith(PUBLIC_SITE + "/"):
+        return raw
+    return ACCOUNT_URL
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.path.join(BASE_DIR, "properos.db")
@@ -551,6 +602,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- API 实现 --------------------------------------------------------- #
     def _api_register(self, request: Request, match: Any, head_only: bool) -> None:
+        if cdifit.enabled():
+            raise ApiError(
+                501,
+                "register_via_cdifit",
+                "账户由 Cdifit 统一管理，请先到 https://www.cdifit.cn 注册，再回来登录",
+            )
         data = self._read_json()
         username = data.get("username")
         password = data.get("password")
@@ -584,28 +641,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_login(self, request: Request, match: Any, head_only: bool) -> None:
         data = self._read_json()
-        username = data.get("username")
+        username = data.get("username") or data.get("email")
         password = data.get("password")
         if not isinstance(username, str) or not isinstance(password, str):
-            raise ApiError(400, "invalid_request", "username/password 必须是字符串")
+            raise ApiError(400, "invalid_request", "username/email 与 password 必须是字符串")
         limiter_key = "api-login:" + request.client_ip
         if LOGIN_LIMITER.is_limited(limiter_key):
             raise ApiError(429, "too_many_attempts", "尝试次数过多，请稍后再试")
-        if not auth.valid_password(password):
+        if not cdifit.enabled() and not auth.valid_password(password):
             raise ApiError(400, "invalid_password", "密码长度不合法")
 
         now = auth.utcnow_iso()
         config = self.server.config
 
-        # CDIFIT_MODE=proxy：密码交给 docs.cdifit.com 校验，本地只维护镜像用户
+        # CDIFIT_MODE=proxy：密码交给 www.cdifit.cn（Cloudreve v4）校验，
+        # 本地只维护镜像用户与自己的 token，不保存第三方密码。
         if cdifit.enabled():
+            account = data.get("email") or data.get("username") or username
+            if not isinstance(account, str) or "@" not in account:
+                raise ApiError(400, "invalid_email", "Cdifit 登录需要邮箱地址")
             try:
-                upstream = cdifit.login(username, password)
+                upstream = cdifit.password_login(account, password)
             except cdifit.CdifitError as exc:
-                raise ApiError(exc.status, "upstream_error", exc.message)
-            mirror_name = upstream.get("username") or username
-            if not auth.valid_username(mirror_name):
-                mirror_name = username
+                if exc.code == 203 and isinstance(exc.data, str):
+                    raise ApiError(
+                        428,
+                        "requires_2fa",
+                        "该 Cdifit 账户启用了两步验证",
+                        headers=[("X-2FA-Session", exc.data)],
+                    )
+                raise ApiError(exc.status, "cdifit_error", exc.message)
+            mirror_name = _mirror_name(upstream.get("nickname", ""),
+                                       upstream.get("email", account))
             with db.session(config.db_path) as conn:
                 user = db.find_user_by_username(conn, mirror_name)
                 if user is None:
@@ -644,6 +711,106 @@ class Handler(BaseHTTPRequestHandler):
             db.touch_user_login(conn, int(user["id"]), now)
         self._send_json(
             200, {"token": token, "expires_at": expires_at}, head_only=head_only
+        )
+
+    def _api_config(self, request: Request, match: Any, head_only: bool) -> None:
+        self._send_json(
+            200,
+            {
+                "cdifit": cdifit.enabled(),
+                "register_url": "https://www.cdifit.cn",
+                "account_url": ACCOUNT_URL,
+                "service": SERVICE,
+                "version": VERSION,
+            },
+            head_only=head_only,
+        )
+
+    def _api_cdifit_start(self, request: Request, match: Any, head_only: bool) -> None:
+        if not cdifit.enabled():
+            raise ApiError(503, "cdifit_disabled", "未启用 Cdifit 账户对接")
+        redirect = _safe_account_redirect(
+            (request.query.get("redirect") or [ACCOUNT_URL])[0]
+        )
+        state = auth.new_token(24)
+        try:
+            url = cdifit.oauth_authorize_url(state)
+        except cdifit.CdifitError as exc:
+            raise ApiError(exc.status, "cdifit_error", exc.message)
+        _remember_state(state, redirect)
+        self._send_json(
+            200, {"authorize_url": url, "state": state}, head_only=head_only
+        )
+
+    def _api_cdifit_callback(self, request: Request, match: Any,
+                             head_only: bool) -> None:
+        code = (request.query.get("code") or [""])[0]
+        state = (request.query.get("state") or [""])[0]
+        redirect = _take_state(state) if state else None
+        if redirect is None:
+            self._redirect(ACCOUNT_URL + "?cdifit_error=invalid_state")
+            return
+        if not code:
+            self._redirect(redirect + "?cdifit_error=missing_code")
+            return
+        try:
+            tokens = cdifit.oauth_exchange(code)
+            info = cdifit.userinfo(tokens.get("access_token", ""))
+        except cdifit.CdifitError as exc:
+            self._redirect(redirect + "?cdifit_error=" + quote(exc.message, safe=""))
+            return
+
+        email = (info.get("email") or info.get("preferred_username")
+                 or info.get("sub") or "cdifit@cdifit.cn")
+        nickname = info.get("name") or info.get("preferred_username") or ""
+        mirror = _mirror_name(str(nickname), str(email))
+        now = auth.utcnow_iso()
+        config = self.server.config
+        with db.session(config.db_path) as conn:
+            user = db.find_user_by_username(conn, mirror)
+            if user is None:
+                db.create_user(conn, mirror, auth.hash_password(auth.new_token(24)), now)
+                user = db.find_user_by_username(conn, mirror)
+            token = auth.new_token()
+            expires_at = auth.iso_in(config.token_ttl)
+            db.purge_expired_tokens(conn, now)
+            db.create_api_token(conn, auth.token_hash(token),
+                                int(user["id"]), now, expires_at)
+            db.touch_user_login(conn, int(user["id"]), now)
+        frag = "cdifit_token=%s&username=%s" % (
+            quote(token, safe=""), quote(mirror, safe=""))
+        self._redirect(redirect.split("#", 1)[0] + "#" + frag)
+
+    def _api_cdifit_2fa(self, request: Request, match: Any,
+                        head_only: bool) -> None:
+        if not cdifit.enabled():
+            raise ApiError(503, "cdifit_disabled", "未启用 Cdifit 账户对接")
+        data = self._read_json()
+        session = data.get("session")
+        code = data.get("code")
+        if not isinstance(session, str) or not isinstance(code, str):
+            raise ApiError(400, "invalid_request", "session/code 必须是字符串")
+        try:
+            upstream = cdifit.finish_2fa(session, code)
+        except cdifit.CdifitError as exc:
+            raise ApiError(exc.status, "cdifit_error", exc.message)
+        mirror = _mirror_name(upstream.get("nickname", ""),
+                              upstream.get("email") or "cdifit@cdifit.cn")
+        now = auth.utcnow_iso()
+        config = self.server.config
+        with db.session(config.db_path) as conn:
+            user = db.find_user_by_username(conn, mirror)
+            if user is None:
+                db.create_user(conn, mirror, auth.hash_password(auth.new_token(24)), now)
+                user = db.find_user_by_username(conn, mirror)
+            token = auth.new_token()
+            expires_at = auth.iso_in(config.token_ttl)
+            db.purge_expired_tokens(conn, now)
+            db.create_api_token(conn, auth.token_hash(token),
+                                int(user["id"]), now, expires_at)
+        self._send_json(
+            200, {"token": token, "expires_at": expires_at, "username": mirror},
+            head_only=head_only,
         )
 
     def _api_unlock_request(
@@ -1005,6 +1172,10 @@ def _content_disposition(filename: str) -> str:
 API_ROUTES = (
     (re.compile(r"^/api/v1/register$"), {"POST"}, "_api_register"),
     (re.compile(r"^/api/v1/login$"), {"POST"}, "_api_login"),
+    (re.compile(r"^/api/v1/config$"), {"GET", "HEAD"}, "_api_config"),
+    (re.compile(r"^/api/v1/cdifit/oauth/start$"), {"GET"}, "_api_cdifit_start"),
+    (re.compile(r"^/api/v1/cdifit/oauth/callback$"), {"GET"}, "_api_cdifit_callback"),
+    (re.compile(r"^/api/v1/cdifit/2fa$"), {"POST"}, "_api_cdifit_2fa"),
     (re.compile(r"^/api/v1/unlock/request$"), {"POST"}, "_api_unlock_request"),
     (re.compile(r"^/api/v1/unlock/verify$"), {"POST"}, "_api_unlock_verify"),
     (re.compile(r"^/api/v1/store/packages$"), {"GET", "HEAD"}, "_api_packages"),

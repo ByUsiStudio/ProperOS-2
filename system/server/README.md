@@ -86,25 +86,58 @@ python3 app.py
 
 命令行参数可临时覆盖：`--host`、`--port`、`--db`、`--reset-admin-key`。
 
-## 账户体系对接 docs.cdifit.com
+## 账户体系对接 www.cdifit.cn（Cloudreve v4）
 
-默认 `CDIFIT_MODE=off`，账号密码由本服务本地保存（PBKDF2）。设置
-`CDIFIT_MODE=proxy` 后，注册/登录会转发给 `docs.cdifit.com` 的账户 API，
-本地只创建镜像用户并签发本服务 token，**不保存第三方密码**。
+`docs.cdifit.com` 只是 API 文档站，真实服务是 **https://www.cdifit.cn**
+（Cloudreve `4.19.1-pro`）。默认 `CDIFIT_MODE=off` 时账号由本服务本地保存；
+设置 `CDIFIT_MODE=proxy` 后，登录会调用 Cloudreve v4 的 JSON API，本地只创建
+镜像用户并签发本服务 token，**不保存第三方密码**。
+
+本项目实际对接的接口（见 `cdifit.py`）：
+
+| 用途 | 请求 |
+|---|---|
+| 密码登录 | `POST /api/v4/session/token`，`{email,password}` |
+| 2FA | `POST /api/v4/session/token/2fa`，`{session,code}` |
+| 刷新令牌 | `PUT /api/v4/session/token/refresh` |
+| 退出 | `DELETE /api/v4/session/token` |
+| 用户信息 | `POST /api/v4/session/oauth/userinfo`，Bearer |
+| OAuth 换码 | `POST /api/v4/session/oauth/token`（form） |
+| 授权页 | `GET https://www.cdifit.cn/session/authorize?response_type=code&...` |
+
+Cloudreve 的响应固定 HTTP 200，真实错误在 `code` 字段：`40020` 凭据错误、
+`203` 需要 2FA、`40026/40027` 需要图形验证码、`40017/40018` 封禁/未激活。
+这些都会映射成本服务明确的 HTTP 错误。
 
 | 变量 | 说明 | 默认 |
 |---|---|---|
 | `CDIFIT_MODE` | `off` / `proxy` | `off` |
-| `CDIFIT_API_BASE` | 上游 API 根地址 | `https://docs.cdifit.com/api` |
-| `CDIFIT_LOGIN_PATH` | 登录路径 | `/auth/login` |
-| `CDIFIT_REGISTER_PATH` | 注册路径 | `/auth/register` |
-| `CDIFIT_CLIENT_ID` | 分配给 ProperOS 的客户端 ID | `properos-yun` |
-| `CDIFIT_CLIENT_SECRET` | 客户端密钥（只放环境变量） | 空 |
+| `CDIFIT_API_BASE` | 真实服务根地址 | `https://www.cdifit.cn` |
+| `CDIFIT_CLIENT_ID` | Cdifit OAuth 客户端 ID | 空 |
+| `CDIFIT_CLIENT_SECRET` | OAuth 客户端密钥（只放环境变量） | 空 |
+| `CDIFIT_REDIRECT_URI` | OAuth 回调 | `https://yunserverapi.properos.cn/api/v1/cdifit/oauth/callback` |
+| `CDIFIT_SCOPE` | OAuth scope | `openid profile offline_access Files.Write` |
+| `PROPEROS_ACCOUNT_URL` | 登录成功回跳的官网账户页 | `https://www.properos.cn/account.html` |
 
-请求体为 `{username,password,client_id[,client_secret]}`，上游返回
-`access_token`/`token` 与 `username`/`user.username` 即可；401/403 映射为
-登录失败，409 映射为用户名占用，网络/5xx 统一返回 502 且不泄露上游细节。
-接口路径可在不改代码的情况下按对方文档调整。
+### 登录方式
+
+1. **邮箱密码**：`POST /api/v1/login {"email":"...","password":"..."}`。
+   如果 Cdifit 开启图形验证码（当前站点为 Turnstile），服务端无法替用户过验证，
+   会返回 `400` 并提示改用 Cdifit OAuth；如果开启 2FA，返回 `428` 与
+   `X-2FA-Session`，再用 `/api/v1/cdifit/2fa` 完成。
+2. **Cdifit OAuth（推荐）**：
+   - `GET /api/v1/cdifit/oauth/start` → `{"authorize_url":"..."}`
+   - 浏览器跳到授权页，回调 `/api/v1/cdifit/oauth/callback?code&state`
+   - 换取 token、拉取 userinfo、创建镜像用户，最后 302 回
+     `PROPEROS_ACCOUNT_URL#cdifit_token=...&username=...`
+3. **注册**：Cloudreve v4 文档没有公开注册 API，因此 `CDIFIT_MODE=proxy` 时
+   `POST /api/v1/register` 返回 `501`，并引导到 `https://www.cdifit.cn` 注册。
+
+### 网站
+
+`account.html` 会请求 `GET /api/v1/config`，检测到 `cdifit: true` 后显示
+「使用 Cdifit 账户登录」「去 Cdifit 注册账户」，邮箱登录失败时提示改用 OAuth。
+OAuth 回调带回的 token 存在 `localStorage`，用于后续申请 ProLoader 解锁密钥。
 
 ## 官网跨域
 

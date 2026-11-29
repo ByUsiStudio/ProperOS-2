@@ -1,5 +1,5 @@
 /* ProperOS 官网账户入口
- * 对接 yunserverapi.properos.cn（该服务再对接 docs.cdifit.com 账户 API）。
+ * 对接 yunserverapi.properos.cn；该服务再对接 www.cdifit.cn（Cloudreve v4）账户 API。
  * 纯静态，无构建步骤；API 地址可用 ?api=https://... 或 localStorage 覆盖。
  */
 (function () {
@@ -12,6 +12,7 @@
     "https://yunserverapi.properos.cn").replace(/\/+$/, "");
 
   const $ = (id) => document.getElementById(id);
+  const config = { cdifit: false, register_url: "https://www.cdifit.cn" };
   const state = {
     mode: "login",
     token: localStorage.getItem("properos.token") || "",
@@ -31,8 +32,10 @@
     let data = null;
     try { data = await res.json(); } catch (_) { /* 非 JSON */ }
     if (!res.ok) {
-      const err = (data && (data.error || data.message)) || ("HTTP " + res.status);
-      throw new Error(err);
+      const err = new Error((data && (data.message || data.error)) || ("HTTP " + res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data || {};
   }
@@ -50,6 +53,10 @@
   }
 
   function setMode(mode) {
+    if (mode === "register" && config.cdifit) {
+      msg("账户由 Cdifit 统一管理，请点击上方「去 Cdifit 注册账户」", true);
+      return;
+    }
     state.mode = mode;
     $("tabLogin").classList.toggle("on", mode === "login");
     $("tabRegister").classList.toggle("on", mode === "register");
@@ -58,15 +65,44 @@
     msg("");
   }
 
+  function applyCdifitMode() {
+    if (!config.cdifit) return;
+    $("userLabel").textContent = "Cdifit 邮箱";
+    $("username").type = "email";
+    $("username").placeholder = "name@example.com";
+    $("username").autocomplete = "email";
+    $("username").removeAttribute("minlength");
+    $("username").removeAttribute("maxlength");
+    $("cdifitLogin").classList.remove("hidden");
+    $("goRegister").classList.remove("hidden");
+    $("tabRegister").textContent = "Cdifit 注册";
+    $("password").autocomplete = "current-password";
+  }
+
+  async function loadConfig() {
+    try {
+      Object.assign(config, await api("/api/v1/config"));
+    } catch (_) {
+      /* 后端不可达时保持本地登录表单 */
+    }
+    applyCdifitMode();
+  }
+
   async function submit(ev) {
     ev.preventDefault();
-    const username = $("username").value.trim();
+    const account = $("username").value.trim();
     const password = $("password").value;
-    if (!/^[a-z][a-z0-9_.-]{2,31}$/.test(username)) {
+
+    if (config.cdifit) {
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(account)) {
+        msg("请输入 Cdifit 邮箱地址");
+        return;
+      }
+    } else if (!/^[a-z][a-z0-9_.-]{2,31}$/.test(account)) {
       msg("用户名需小写字母开头，3-32 位，仅 a-z 0-9 _ . -");
       return;
     }
-    if (password.length < 8) { msg("密码至少 8 位"); return; }
+    if (!password) { msg("请输入密码"); return; }
 
     $("submitBtn").disabled = true;
     msg(state.mode === "login" ? "正在登录…" : "正在注册…", true);
@@ -74,23 +110,47 @@
       if (state.mode === "register") {
         await api("/api/v1/register", {
           method: "POST",
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ username: account, password }),
         });
       }
+      const payload = config.cdifit
+        ? { email: account, password }
+        : { username: account, password };
       const data = await api("/api/v1/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify(payload),
       });
       state.token = data.token || "";
-      state.user = data.username || username;
+      state.user = data.username || account;
       localStorage.setItem("properos.token", state.token);
       localStorage.setItem("properos.user", state.user);
       $("password").value = "";
       showLoggedIn();
     } catch (e) {
-      msg("操作失败：" + e.message);
+      if (e.status === 428) {
+        msg("该 Cdifit 账户启用了两步验证，请先在 Cdifit 完成 2FA 或使用 Cdifit 登录");
+      } else {
+        msg("操作失败：" + e.message);
+      }
     } finally {
       $("submitBtn").disabled = false;
+    }
+  }
+
+  async function cdifitLogin() {
+    $("cdifitLogin").disabled = true;
+    try {
+      const data = await api("/api/v1/cdifit/oauth/start?redirect=" +
+        encodeURIComponent(location.href.split("#")[0]));
+      if (data.authorize_url) {
+        location.href = data.authorize_url;
+        return;
+      }
+      msg("Cdifit 未返回授权地址");
+    } catch (e) {
+      msg("Cdifit 登录不可用：" + e.message);
+    } finally {
+      $("cdifitLogin").disabled = false;
     }
   }
 
@@ -133,12 +193,29 @@
     msg("已退出登录", true);
   }
 
+  /* Cdifit OAuth 回调：yunserverapi 会带 #cdifit_token=...&username=... 回来 */
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+  if (hash.get("cdifit_token")) {
+    state.token = hash.get("cdifit_token");
+    state.user = hash.get("username") || "Cdifit 用户";
+    localStorage.setItem("properos.token", state.token);
+    localStorage.setItem("properos.user", state.user);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  const oauthError = params.get("cdifit_error") || hash.get("cdifit_error");
+  if (oauthError) msg("Cdifit 登录失败：" + oauthError);
+
   $("tabLogin").addEventListener("click", () => setMode("login"));
   $("tabRegister").addEventListener("click", () => setMode("register"));
   $("authForm").addEventListener("submit", submit);
   $("getKey").addEventListener("click", getKey);
   $("logout").addEventListener("click", logout);
+  $("cdifitLogin").addEventListener("click", cdifitLogin);
+  $("goRegister").addEventListener("click", () => {
+    location.href = config.register_url || "https://www.cdifit.cn";
+  });
 
-  setMode(state.token ? "login" : "login");
+  setMode("login");
   if (state.token) showLoggedIn();
+  loadConfig();
 })();
