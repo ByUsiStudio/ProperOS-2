@@ -91,7 +91,25 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
      cd system/site && npm install && npm start        # 或 npm run export 静态导出
      ```
 
-## 四、版本
+## 四、ProLoader 安全开关与账户体系
+
+- **ProLoader 解锁**：设备上运行 `proloader unlock`，图形弹窗输入官方注册服务器
+  签发的一次性密钥；解锁后开机日志以红色警告提示系统可能不再安全。
+- **sudo 门禁**：默认禁止提权；只有引导链确认已解锁才放行 `sudo`。
+- **强制普通账户**：安装器必须创建管理员账户，root 仅保留空密码兜底。
+- **商店签名**：只允许安装 `/etc/properos/keys/store.pub` 对应私钥签名的
+  `.ppkg` / `.papp`；未签名包一律拒绝。
+- **云端后端**：`system/server/`（Python 标准库，0.0.0.0:9790）提供账户、
+  ProLoader 解锁密钥、应用商店与 `/ht_admin` 管理后台；首次启动打印临时
+  管理密钥并强制改密，其他路径 302 到 `https://www.properos.cn`。
+- **官网账户**：`system/site/account.html` 对接 `yunserverapi.properos.cn`；
+  后端可通过 `CDIFIT_MODE=proxy` 对接 `docs.cdifit.com` 账户 API。
+- **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
+  不再使用 JSON UI；示例见 `system/apps-native/welcome/`，其余系统应用按此迁移。
+
+完整说明与验证记录见 `system/docs/13-ProLoader解锁与云端账户.md`。
+
+## 五、版本
 
 ProperOS 25.0.0 (Two Dot Five) · arm64 · Debian bookworm 基底 · Plasma Mobile 5.27
 Linux 7.3.6 · 引导 ProLoader / GRUB EFI · 应用格式 .ppkg
