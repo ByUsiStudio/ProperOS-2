@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 宿主机（Linux / WSL）单元测试：gcc + ASan/UBSan
+# 用法：bash run-tests.sh            默认带 ASan/UBSan
+#       SAN=0 bash run-tests.sh       关闭 sanitizer
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(dirname "$HERE")"
+CC="${CC:-cc}"
+OUT="$HERE/build"
+mkdir -p "$OUT"
+
+FLAGS=(-std=gnu11 -O1 -g -Wall -Wextra -fno-omit-frame-pointer)
+if [ "${SAN:-1}" = 1 ]; then
+    FLAGS+=(-fsanitize=address,undefined)
+fi
+
+build_run() {
+    local name="$1"; shift
+    echo "== $name"
+    "$CC" "${FLAGS[@]}" "-I$ROOT/common" "-I$ROOT/jspk" \
+        -o "$OUT/$name" "$HERE/test_$name.c" "$@"
+    "$OUT/$name"
+}
+
+build_run sha256  "$ROOT/common/sha256.c"
+build_run json    "$ROOT/jspk/json.c"
+build_run inflate "$ROOT/jspk/inflate.c"
+build_run zip     "$ROOT/jspk/zip.c" "$ROOT/jspk/inflate.c"
+
+echo "All tests passed."
