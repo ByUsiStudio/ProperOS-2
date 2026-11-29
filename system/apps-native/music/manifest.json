@@ -1,0 +1,14 @@
+{
+  "id": "miao.byusistudio.music",
+  "name": "音乐",
+  "version": "25.0.0",
+  "runtime": "native",
+  "binary": "bin/music",
+  "icon": "music",
+  "color": "#A5D6A7",
+  "developer": "ByUsi Studio · 北啊呢",
+  "summary": "原生 .ppkg 音乐播放器（无 JSON UI）",
+  "entry": "bin/music",
+  "permissions": [],
+  "categories": ["application"]
+}

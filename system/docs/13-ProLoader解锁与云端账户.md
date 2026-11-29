@@ -130,17 +130,25 @@ python3 test_cdifit.py    # 10 项 Cdifit 适配层测试（本地 mock）
 - `properos-app` 支持 `manifest.json` 的 `runtime: "native"`：直接 exec
   包内 ELF（`binary`/`entry`），不再解析 JSON UI；ZIP 包暂不支持原生。
 - `ppkg-app.py` 会把 `binary` 对应文件以 0755 打进 payload。
-- 新增示例 `system/apps-native/welcome/`（纯 C + gfx 绘制），
-  构建/打包脚本 `system/build/arch/arm64/25-native-apps.sh`。
+- 新增原生应用框架 `apps-native/common/napp.{h,c}`：统一 Wayland/fbdev 入口、
+  `--render WxH out.bmp` 离屏验证、输入轮询与淡绿/淡蓝控件。
+- 已迁移全部 11 个系统应用：welcome、calc、clock、files、terminal、settings、
+  phone、message、music、store、camera，全部由 C/gfx 绘制，无 JSON UI。
+- 构建/打包脚本 `system/build/arch/arm64/25-native-apps.sh` 会自动发现
+  `apps-native/*/main.c`，编译并打包为 `.ppkg`（bin 权限 0755）。
+- `20-rootfs.sh` 默认（`NATIVE_APPS=1`）构建原生应用并覆盖
+  `/opt/properos/apps` 下的 JSON 版本；构建失败才回退 JSON，避免断链。
 - 系统配色改为淡绿/淡蓝（gfx 主题、安装器、11 个应用 manifest 主色）。
 
-实测：`properos-app /opt/.../welcome-native` 正确执行原生 ELF；
-打包后 `bin/welcome` 权限为 0755。
+实测：`properos-app` 正确执行原生 ELF；三个应用均能用
+`--render 720x1280 out.bmp` 离屏渲染（计算器/时钟截图已验证布局）；
+打包后 `bin/{calc,clock,welcome}` 权限为 0755。
 
 ## 8. 仍待完成
 
-1. 其余 10 个系统应用（设置、文件、时钟等）的 UI 仍需从 JSON 迁移到
-   原生 C；本轮已打通运行时、打包、示例与配色。
+1. 11 个系统应用已全部提供原生 `.ppkg` 版本；仍需在真机/ISO 上做逐项功能
+   回归（相机帧率、音频输出、调制解调器路径等），并确认构建机上 arm64
+   动态链接（Wayland）依赖齐全。
 2. Cdifit OAuth 需要在 Cdifit 管理端登记 ProperOS 的 client_id/secret 与回调
    `https://yunserverapi.properos.cn/api/v1/cdifit/oauth/callback`；当前代码
    已按 Cloudreve v4 文档实现，拿到凭据后即可联调。若站点开启 Turnstile，

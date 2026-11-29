@@ -40,7 +40,7 @@
 | `overlay/` | 系统根叠加层：systemd 单元、网络/时区/firstboot、EFI 引导器 |
 | `tools/` | 字体烘焙（`gen_font.py`）、应用打包（`ppkg-app.py`）、商店签名密钥（`store-keygen.sh`）、Secure Boot MOK 登记（`mok-enroll.sh`）、源码打包 |
 | `server/` | Python 后端：注册/登录、ProLoader 解锁密钥、应用商店、`/ht_admin` 管理后台（0.0.0.0:9790） |
-| `apps-native/` | 原生 `.ppkg` 应用（C + gfx，无 JSON UI）示例与迁移模板 |
+| `apps-native/` | 11 个原生 `.ppkg` 系统应用（C + gfx，无 JSON UI），构建时覆盖 JSON 版本 |
 | `docs/` | 架构、构建、验证记录、设备移植，以及 `screenshots/` 实机截图 |
 | `site/` | 官网源码（纯静态 HTML/CSS/JS，无外部依赖、无构建步骤） |
 
@@ -227,6 +227,9 @@ podman run --rm -p 8080:80 nginx:alpine
 # 可选：生成应用商店签名密钥，并把公钥装进镜像
 bash tools/store-keygen.sh build/keys
 export STORE_PUB=$PWD/build/keys/store.pub
+
+# 原生应用默认随 20-rootfs 构建并覆盖 JSON UI；如只想构建应用：
+# bash build/arch/arm64/25-native-apps.sh
 
 sudo bash build/arch/arm64/all.sh
 ```

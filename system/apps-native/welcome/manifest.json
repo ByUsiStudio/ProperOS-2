@@ -1,5 +1,5 @@
 {
-  "id": "miao.byusistudio.welcome.native",
+  "id": "miao.byusistudio.welcome",
   "name": "欢迎使用",
   "version": "25.0.0",
   "runtime": "native",
@@ -10,5 +10,7 @@
   "summary": "原生 .ppkg 应用示例（无 JSON UI）",
   "entry": "bin/welcome",
   "permissions": [],
-  "categories": ["application"]
+  "categories": [
+    "application"
+  ]
 }

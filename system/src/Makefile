@@ -75,9 +75,18 @@ $(BIN)/properos-bootctl: bootctl/bootctl.c $(COMMON) | $(BIN)
 $(BIN)/sudo-gate: sudo-gate/sudo_gate.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-# 原生 .ppkg 应用示例（无 JSON UI）：作为系统应用原生化迁移的模板
-$(BIN)/welcome-native: ../apps-native/welcome/main.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h | $(BIN)
-	$(CC) $(CFLAGS_DYN) $(GFXINC) $(INCS) -o $@ ../apps-native/welcome/main.c 	    $(GFXSRC) $(JSPK_EXTRA) common/util.c -lm $(WL_LIB)
+# 原生 .ppkg 应用（无 JSON UI）：apps-native/<名字>/main.c → build/<arch>/<名字>-native
+NATIVE_NAMES := $(notdir $(patsubst %/main.c,%,$(wildcard ../apps-native/*/main.c)))
+NATIVE_BINS  := $(addprefix $(BIN)/,$(addsuffix -native,$(NATIVE_NAMES)))
+
+# 终端原生应用额外链接真实 PTY/VT100 实现
+$(BIN)/terminal-native: ../apps-native/terminal/main.c ../apps-native/common/napp.c jspk/term.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h | $(BIN)
+	$(CC) $(CFLAGS_DYN) $(GFXINC) -I../apps-native/common -Ijspk $(INCS) -o $@ 	    ../apps-native/terminal/main.c ../apps-native/common/napp.c jspk/term.c $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
+
+$(BIN)/%-native: ../apps-native/%/main.c ../apps-native/common/napp.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h | $(BIN)
+	$(CC) $(CFLAGS_DYN) $(GFXINC) -I../apps-native/common $(INCS) -o $@ 	    ../apps-native/$*/main.c ../apps-native/common/napp.c $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
+
+native-apps: $(NATIVE_BINS)
 
 $(BIN)/properos-shell: shell/shell.c $(GFXSRC) gfx/font_atlas.h jspk/zip.c jspk/inflate.c jspk/json.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(GFXINC) -Ijspk $(INCS) -o $@ shell/shell.c $(GFXSRC) jspk/zip.c jspk/inflate.c jspk/json.c $(COMMON) $(LDFLAGS)
@@ -128,4 +137,4 @@ test:
 clean:
 	rm -rf build tests/build
 
-.PHONY: all install clean apps test
+.PHONY: all install clean apps test native-apps

@@ -1,0 +1,14 @@
+{
+  "id": "miao.byusistudio.settings",
+  "name": "设置",
+  "version": "25.0.0",
+  "runtime": "native",
+  "binary": "bin/settings",
+  "icon": "settings",
+  "color": "#8FD9B6",
+  "developer": "ByUsi Studio · 北啊呢",
+  "summary": "原生 .ppkg 设置（显示/声音/存储/关于，无 JSON UI）",
+  "entry": "bin/settings",
+  "permissions": [],
+  "categories": ["application"]
+}

@@ -106,7 +106,7 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
   后端可通过 `CDIFIT_MODE=proxy` 对接 **www.cdifit.cn**（Cloudreve v4）
   的登录/用户信息/OAuth API（`docs.cdifit.com` 仅为文档站）。
 - **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
-  不再使用 JSON UI；示例见 `system/apps-native/welcome/`，其余系统应用按此迁移。
+  不再使用 JSON UI；11 个系统应用均已提供原生版本，构建时默认覆盖 JSON UI。
 
 完整说明与验证记录见 `system/docs/13-ProLoader解锁与云端账户.md`。
 

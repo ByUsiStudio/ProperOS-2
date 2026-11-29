@@ -11,7 +11,8 @@ MIRROR="${DEBIAN_MIRROR_ARM64:-http://mirrors.cloud.tencent.com/debian}"
 PKGS="systemd,systemd-sysv,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,curl,wget,nano,less,\
 openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,fuse-overlayfs,netavark,aardvark-dns,\
 nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,grub2-common,\
-console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail"
+console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail,\
+libwayland-dev"
 
 if [ ! -f "$ROOT/etc/debian_version" ]; then
     log "debootstrap arm64 → $ROOT"
@@ -78,6 +79,24 @@ if [ -x "$ROOT/usr/bin/sudo" ] && [ -x "$ROOT/usr/lib/properos/sudo-gate" ]; the
             >/dev/null 2>&1 || mv "$ROOT/usr/bin/sudo" "$ROOT/usr/bin/sudo.real"
     fi
     install -m 4755 "$ROOT/usr/lib/properos/sudo-gate" "$ROOT/usr/bin/sudo"
+fi
+
+# 系统应用原生化：编译 apps-native/* 并覆盖 /opt/properos/apps 下的 JSON UI 版本。
+# 失败时保留 JSON 版本，不让整条构建链中断。
+if [ "${NATIVE_APPS:-1}" = 1 ]; then
+    log "构建并安装原生 .ppkg 系统应用"
+    if ARCH=arm64 bash "$REPO/build/arch/arm64/25-native-apps.sh"; then
+        rm -rf "$WORK/native-unpack"
+        mkdir -p "$WORK/native-unpack"
+        for pkg in "$WORK"/apps-native/*.ppkg; do
+            [ -f "$pkg" ] || continue
+            tar -xzf "$pkg" -C "$WORK/native-unpack" payload
+            cp -a "$WORK/native-unpack/payload/." "$ROOT"/
+            rm -rf "$WORK/native-unpack/payload"
+        done
+    else
+        warn "原生应用构建失败，保留 JSON UI 版本"
+    fi
 fi
 
 log "安装应用商店公钥"
