@@ -1,0 +1,59 @@
+# ProperOS Yun —— 云端后端（API + /ht_admin 管理后台）
+#
+# 安装：
+#   sudo useradd --system --home /opt/properos --shell /usr/sbin/nologin properos
+#   sudo mkdir -p /opt/properos /var/lib/properos-yun
+#   sudo cp -r system/server /opt/properos/server
+#   sudo chown -R properos:properos /opt/properos /var/lib/properos-yun
+#   sudo install -m 0644 /opt/properos/server/properos-yun.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now properos-yun
+#   sudo journalctl -u properos-yun -n 50 --no-pager   # 首次启动的临时管理密钥
+#
+# 如不使用 properos 用户，请同步修改 User=/Group= 与相关路径。
+
+[Unit]
+Description=ProperOS Yun backend (public API + /ht_admin console)
+Documentation=file:/opt/properos/server/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=properos
+Group=properos
+WorkingDirectory=/opt/properos/server
+
+Environment=HOST=0.0.0.0
+Environment=PORT=9790
+Environment=PROPEROS_DB=/var/lib/properos-yun/properos.db
+Environment=PROPEROS_PACKAGES_DIR=/opt/properos/server/packages
+Environment=PROPEROS_COOKIE_SECURE=0
+Environment=PROPEROS_TRUST_PROXY=0
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/usr/bin/python3 /opt/properos/server/app.py
+Restart=on-failure
+RestartSec=3s
+StateDirectory=properos-yun
+UMask=0077
+
+# 基础加固
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/properos-yun
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

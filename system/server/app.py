@@ -1,0 +1,1176 @@
+#!/usr/bin/env python3
+"""ProperOS Yun —— 云端后端（API + 管理后台 /ht_admin）。
+
+只使用 Python 3.11+ 标准库：http.server / sqlite3 / hashlib / hmac /
+secrets / json / urllib / threading。
+
+主要路由：
+  GET  /health                                      健康检查（公开）
+  *    /api/v1/...                                   JSON 公共 API
+  *    /ht_admin...                                管理后台（唯一入口）
+  其它任何路径                                      302 -> https://www.properos.cn
+
+运行：
+  python3 app.py
+环境变量：HOST / PORT / PROPEROS_DB / PROPEROS_PACKAGES_DIR 等，见 README.md。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import signal
+import socketserver
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+from dataclasses import dataclass
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Optional
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import admin
+import auth
+import cdifit
+import db
+
+SERVICE = "properos-yun"
+VERSION = "1.0.0"
+PUBLIC_SITE = "https://www.properos.cn"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DB = os.path.join(BASE_DIR, "properos.db")
+DEFAULT_PACKAGES_DIR = os.path.join(BASE_DIR, "packages")
+
+MAX_JSON_BODY = 256 * 1024
+MAX_FORM_BODY = 64 * 1024
+MAX_PATH_LENGTH = 2048
+
+DEFAULT_PORT = 9790
+DEFAULT_TOKEN_TTL_HOURS = 24 * 7
+DEFAULT_ADMIN_SESSION_HOURS = 8
+DEFAULT_UNLOCK_HOURS = 24
+
+# 失败限流（进程内）：普通登录 / 解锁校验
+LOGIN_LIMITER = auth.RateLimiter(limit=12, window_seconds=300.0)
+VERIFY_LIMITER = auth.RateLimiter(limit=30, window_seconds=300.0)
+
+
+# --------------------------------------------------------------------------- #
+# 配置
+# --------------------------------------------------------------------------- #
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise SystemExit("[properos-yun] 环境变量 %s 必须是整数" % name)
+    if not (minimum <= value <= maximum):
+        raise SystemExit(
+            "[properos-yun] 环境变量 %s 必须在 %d~%d 之间" % (name, minimum, maximum)
+        )
+    return value
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Config:
+    host: str = "0.0.0.0"
+    port: int = DEFAULT_PORT
+    db_path: str = DEFAULT_DB
+    packages_dir: str = DEFAULT_PACKAGES_DIR
+    token_ttl: int = DEFAULT_TOKEN_TTL_HOURS * 3600
+    admin_session_ttl: int = DEFAULT_ADMIN_SESSION_HOURS * 3600
+    unlock_ttl: int = DEFAULT_UNLOCK_HOURS * 3600
+    cookie_secure: bool = False
+    trust_proxy: bool = False
+    csrf_lenient: bool = False
+    bootstrap_admin_key: Optional[str] = None
+    pepper: str = ""
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        host = (os.environ.get("HOST") or "").strip() or "0.0.0.0"
+        if any(char in host for char in ("/", " ")):
+            raise SystemExit("[properos-yun] HOST 不是合法的监听地址")
+        db_path = os.path.abspath(
+            os.environ.get("PROPEROS_DB") or DEFAULT_DB
+        )
+        packages_dir = os.path.abspath(
+            os.environ.get("PROPEROS_PACKAGES_DIR") or DEFAULT_PACKAGES_DIR
+        )
+        bootstrap = (os.environ.get("PROPEROS_BOOTSTRAP_ADMIN_KEY") or "").strip()
+        return cls(
+            host=host,
+            port=_env_int("PORT", DEFAULT_PORT, 0, 65535),
+            db_path=db_path,
+            packages_dir=packages_dir,
+            token_ttl=_env_int(
+                "PROPEROS_TOKEN_TTL_HOURS", DEFAULT_TOKEN_TTL_HOURS, 0, 24 * 365
+            )
+            * 3600,
+            admin_session_ttl=_env_int(
+                "PROPEROS_ADMIN_SESSION_HOURS", DEFAULT_ADMIN_SESSION_HOURS, 0, 24 * 30
+            )
+            * 3600,
+            unlock_ttl=_env_int("PROPEROS_UNLOCK_HOURS", DEFAULT_UNLOCK_HOURS, 0, 24 * 30)
+            * 3600,
+            cookie_secure=_env_bool("PROPEROS_COOKIE_SECURE", False),
+            trust_proxy=_env_bool("PROPEROS_TRUST_PROXY", False),
+            csrf_lenient=_env_bool("PROPEROS_CSRF_LENIENT", False),
+            bootstrap_admin_key=bootstrap or None,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 请求 / 错误
+# --------------------------------------------------------------------------- #
+class ApiError(Exception):
+    """API 的可预期错误，最终统一序列化为 JSON。"""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        headers: Optional[list] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.headers = list(headers or [])
+
+
+class Request:
+    """传给 admin.handle 的轻量请求视图（duck typing，便于测试）。"""
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        query: dict,
+        headers: Any,
+        client_ip: str,
+    ) -> None:
+        self.method = method
+        self.path = path
+        self.query = query
+        self.headers = headers
+        self.client_ip = client_ip
+        self.form: dict = {}
+        self.cookies: dict = {}
+        self.catalog: Any = None
+
+    def q(self, name: str, default: str = "") -> str:
+        values = self.query.get(name)
+        return values[0] if values else default
+
+
+def _normalise_path(raw_path: str) -> str:
+    if not raw_path:
+        return "/"
+    path = unquote(raw_path)
+    if not path.startswith("/"):
+        path = "/" + path
+    if len(path) > MAX_PATH_LENGTH:
+        raise ApiError(414, "uri_too_long", "请求路径过长")
+    while len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# 应用包目录（扫描 packages/，严格按目录清单映射，不拼接用户输入）
+# --------------------------------------------------------------------------- #
+class PackageCatalog:
+    ALLOWED_SUFFIXES = (".ppkg", ".papp")
+    ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$")
+    STEM_RE = re.compile(r"^(.+?)[-_]v?(\d+(?:\.\d+)*)$")
+    MAX_META_BYTES = 64 * 1024
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+
+    def _read_meta(self, path: str) -> dict:
+        try:
+            if os.path.getsize(path) > self.MAX_META_BYTES:
+                return {}
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _split_stem(self, stem: str) -> tuple:
+        match = self.STEM_RE.match(stem)
+        if match:
+            return match.group(1), match.group(2)
+        return stem, ""
+
+    def scan(self) -> list:
+        """返回按 id/version 排序的包清单；目录不存在或不可读时返回空列表。"""
+        try:
+            names = sorted(os.listdir(self.root))
+        except OSError:
+            return []
+
+        packages: list = []
+        seen: set = set()
+        for name in names:
+            if name.startswith("."):
+                continue
+            full_path = os.path.join(self.root, name)
+            try:
+                if not os.path.isfile(full_path):
+                    continue
+            except OSError:
+                continue
+            stem, extension = os.path.splitext(name)
+            if extension.lower() not in self.ALLOWED_SUFFIXES:
+                continue
+
+            meta = self._read_meta(os.path.join(self.root, stem + ".json"))
+            stem_id, stem_version = self._split_stem(stem)
+
+            meta_id = meta.get("id")
+            package_id = meta_id.strip() if isinstance(meta_id, str) and meta_id.strip() else stem_id
+            meta_version = meta.get("version")
+            version = (
+                meta_version.strip()
+                if isinstance(meta_version, str) and meta_version.strip()
+                else (stem_version or "0.0.0")
+            )
+
+            if not self.ID_RE.fullmatch(package_id) or not self.VERSION_RE.fullmatch(version):
+                sys.stderr.write(
+                    "[properos-yun] 跳过非法应用包（id/version 不合法）：%s\n" % name
+                )
+                continue
+            if (package_id, version) in seen:
+                sys.stderr.write(
+                    "[properos-yun] 跳过重复应用包：%s %s（%s）\n"
+                    % (package_id, version, name)
+                )
+                continue
+            seen.add((package_id, version))
+
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                continue
+
+            entry = {
+                "id": package_id,
+                "name": str(meta.get("name") or package_id),
+                "version": version,
+                "summary": str(meta.get("summary") or ""),
+                "description": str(meta.get("description") or ""),
+                "author": str(meta.get("author") or ""),
+                "icon": str(meta.get("icon") or ""),
+                "categories": [
+                    str(item)
+                    for item in (meta.get("categories") or [])
+                    if isinstance(item, (str, int, float))
+                ]
+                if isinstance(meta.get("categories"), list)
+                else [],
+                "filename": name,
+                "size": int(stat.st_size),
+                "updated_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(stat.st_mtime)
+                ),
+                "download_url": "/api/v1/store/packages/%s/%s/download"
+                % (quote(package_id, safe=""), quote(version, safe="")),
+                "path": full_path,
+            }
+            sha = meta.get("sha256")
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+                entry["sha256"] = sha.lower()
+            packages.append(entry)
+
+        packages.sort(key=lambda item: (item["id"].lower(), item["version"]))
+        return packages
+
+    def find(self, package_id: str, version: str) -> Optional[dict]:
+        for package in self.scan():
+            if package["id"] == package_id and package["version"] == version:
+                return package
+        return None
+
+    def resolve_path(self, package: dict) -> Optional[str]:
+        """把清单里的路径解析成真实文件；必须仍在 packages/ 目录内。"""
+        path = package.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        try:
+            root = os.path.realpath(self.root)
+            target = os.path.realpath(path)
+            if os.path.commonpath((root, target)) != root:
+                return None
+        except (OSError, ValueError):
+            return None
+        if not os.path.isfile(target):
+            return None
+        return target
+
+
+PUBLIC_PACKAGE_FIELDS = (
+    "id",
+    "name",
+    "version",
+    "summary",
+    "description",
+    "author",
+    "icon",
+    "categories",
+    "filename",
+    "size",
+    "sha256",
+    "updated_at",
+    "download_url",
+)
+
+
+def public_package(package: dict) -> dict:
+    return {key: package[key] for key in PUBLIC_PACKAGE_FIELDS if key in package}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP 服务器
+# --------------------------------------------------------------------------- #
+class YunServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        address: tuple,
+        handler_class: type,
+        config: Config,
+        catalog: PackageCatalog,
+        pepper: str,
+    ) -> None:
+        self.config = config
+        self.catalog = catalog
+        self.pepper = pepper
+        super().__init__(address, handler_class)
+
+    def server_bind(self) -> None:
+        """跳过 HTTPServer 默认的 getfqdn()。
+
+        没有外网/DNS 的机器上反解主机名可能阻塞数十秒，这里直接用监听地址。
+        """
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "properos-yun/" + VERSION
+    sys_version = ""
+    timeout = 30
+
+    # -- 基础方法 ---------------------------------------------------------- #
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle("GET")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle("HEAD")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle("PUT")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._handle("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle("DELETE")
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._handle("OPTIONS")
+
+    # -- 日志：不记录查询串，避免任何敏感信息进日志 -------------------------- #
+    def log_message(self, fmt: str, *args: Any) -> None:
+        try:
+            sys.stderr.write("[properos-yun] " + (fmt % args) + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        try:
+            path = (self.path or "").split("?", 1)[0]
+            sys.stderr.write(
+                "[properos-yun] %s %s %s -> %s\n"
+                % (self._client_ip(), self.command, path, code)
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    # -- 分发 -------------------------------------------------------------- #
+    def _handle(self, method: str) -> None:
+        self._responded = False
+        try:
+            self._dispatch(method)
+        except admin.HtmlError as exc:
+            self._safe_admin_error(exc.status, exc.message)
+        except ApiError as exc:
+            self._safe_json_error(
+                exc.status, exc.code, exc.message, headers=exc.headers
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:  # 兜底：日志留堆栈，响应绝不泄露
+            traceback.print_exc()
+            self._safe_json_error(500, "internal_error", "服务器内部错误")
+
+    def _dispatch(self, method: str) -> None:
+        raw_path = self.path or "/"
+        try:
+            split = urlsplit(raw_path)
+        except ValueError:
+            raise ApiError(400, "bad_request", "无法解析请求路径")
+
+        path = _normalise_path(split.path)
+        if "\x00" in path:
+            raise ApiError(400, "bad_request", "请求路径包含非法字符")
+        try:
+            query = parse_qs(split.query, keep_blank_values=True, max_num_fields=200)
+        except ValueError:
+            raise ApiError(400, "bad_request", "查询参数过多")
+
+        request = Request(
+            method=method,
+            path=path,
+            query=query,
+            headers=self.headers,
+            client_ip=self._client_ip(),
+        )
+        request.catalog = self.server.catalog
+
+        if path == "/ht_admin" or path.startswith("/ht_admin/"):
+            self._handle_admin(request)
+            return
+        if path == "/health":
+            if method not in ("GET", "HEAD"):
+                raise ApiError(
+                    405,
+                    "method_not_allowed",
+                    "健康检查只支持 GET",
+                    headers=[("Allow", "GET, HEAD")],
+                )
+            self._send_json(
+                200,
+                {"ok": True, "service": SERVICE, "version": VERSION},
+                head_only=(method == "HEAD"),
+            )
+            return
+        if path.startswith("/api/"):
+            if method == "OPTIONS":
+                # 官网（www.properos.cn）跨域调用账户 API 的预检
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin",
+                                 os.environ.get("PROPEROS_CORS_ORIGIN", "*"))
+                self.send_header("Access-Control-Allow-Methods",
+                                 "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers",
+                                 "Content-Type, Authorization")
+                self.send_header("Access-Control-Max-Age", "600")
+                self.send_header("Vary", "Origin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self._responded = True
+                return
+            self._dispatch_api(request)
+            return
+
+        # 除 /ht_admin*、/api/*、/health 之外一律回官网
+        self._redirect(PUBLIC_SITE)
+
+    # -- 管理后台 ---------------------------------------------------------- #
+    def _handle_admin(self, request: Request) -> None:
+        head_only = request.method == "HEAD"
+        if head_only:
+            request.method = "GET"
+        if request.method == "POST":
+            try:
+                request.form = self._read_form()
+            except ApiError as exc:
+                response = admin.error_response(request, exc.status, exc.message)
+                self._send_admin_response(response, False)
+                return
+        request.cookies = self._parse_cookies()
+        config = self.server.config
+        with db.session(config.db_path) as conn:
+            try:
+                response = admin.handle(request, conn, config)
+            except admin.HtmlError as exc:
+                response = admin.error_response(request, exc.status, exc.message)
+        self._send_admin_response(response, head_only)
+
+    # -- API -------------------------------------------------------------- #
+    def _dispatch_api(self, request: Request) -> None:
+        for pattern, methods, handler_name in API_ROUTES:
+            match = pattern.match(request.path)
+            if match is None:
+                continue
+            if request.method not in methods:
+                raise ApiError(
+                    405,
+                    "method_not_allowed",
+                    "该接口不支持此方法",
+                    headers=[("Allow", ", ".join(sorted(methods)))],
+                )
+            head_only = request.method == "HEAD"
+            getattr(self, handler_name)(request, match, head_only)
+            return
+        raise ApiError(404, "not_found", "接口不存在")
+
+    # -- API 实现 --------------------------------------------------------- #
+    def _api_register(self, request: Request, match: Any, head_only: bool) -> None:
+        data = self._read_json()
+        username = data.get("username")
+        password = data.get("password")
+        if not auth.valid_username(username):
+            raise ApiError(
+                400,
+                "invalid_username",
+                "用户名必须是 3-32 位小写字母、数字或 _ . -",
+            )
+        if not auth.valid_password(password):
+            raise ApiError(400, "invalid_password", "密码至少 8 位（最多 1024 位）")
+
+        now = auth.utcnow_iso()
+        if cdifit.enabled():
+            try:
+                cdifit.register(username, password)
+            except cdifit.CdifitError as exc:
+                raise ApiError(exc.status, "upstream_error", exc.message)
+        # 上游账户存在时本地只保存镜像用户与随机密码，绝不保存第三方密码
+        local_password = auth.new_token(24) if cdifit.enabled() else password
+        with db.session(self.server.config.db_path) as conn:
+            try:
+                user_id = db.create_user(
+                    conn, username, auth.hash_password(local_password), now
+                )
+            except sqlite3.IntegrityError:
+                raise ApiError(409, "username_taken", "用户名已被占用")
+        self._send_json(
+            201, {"user_id": user_id, "username": username}, head_only=head_only
+        )
+
+    def _api_login(self, request: Request, match: Any, head_only: bool) -> None:
+        data = self._read_json()
+        username = data.get("username")
+        password = data.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise ApiError(400, "invalid_request", "username/password 必须是字符串")
+        limiter_key = "api-login:" + request.client_ip
+        if LOGIN_LIMITER.is_limited(limiter_key):
+            raise ApiError(429, "too_many_attempts", "尝试次数过多，请稍后再试")
+        if not auth.valid_password(password):
+            raise ApiError(400, "invalid_password", "密码长度不合法")
+
+        now = auth.utcnow_iso()
+        config = self.server.config
+
+        # CDIFIT_MODE=proxy：密码交给 docs.cdifit.com 校验，本地只维护镜像用户
+        if cdifit.enabled():
+            try:
+                upstream = cdifit.login(username, password)
+            except cdifit.CdifitError as exc:
+                raise ApiError(exc.status, "upstream_error", exc.message)
+            mirror_name = upstream.get("username") or username
+            if not auth.valid_username(mirror_name):
+                mirror_name = username
+            with db.session(config.db_path) as conn:
+                user = db.find_user_by_username(conn, mirror_name)
+                if user is None:
+                    db.create_user(conn, mirror_name,
+                                   auth.hash_password(auth.new_token(24)), now)
+                    user = db.find_user_by_username(conn, mirror_name)
+                token = auth.new_token()
+                expires_at = auth.iso_in(config.token_ttl)
+                db.purge_expired_tokens(conn, now)
+                db.create_api_token(conn, auth.token_hash(token),
+                                    int(user["id"]), now, expires_at)
+                db.touch_user_login(conn, int(user["id"]), now)
+            self._send_json(
+                200,
+                {"token": token, "expires_at": expires_at, "username": mirror_name},
+                head_only=head_only,
+            )
+            return
+
+        with db.session(config.db_path) as conn:
+            user = db.find_user_by_username(conn, username)
+            if user is None:
+                auth.verify_password(password, auth.dummy_password_hash())
+                LOGIN_LIMITER.record(limiter_key)
+                raise ApiError(401, "invalid_credentials", "用户名或密码错误")
+            if not auth.verify_password(password, str(user["password_hash"])):
+                LOGIN_LIMITER.record(limiter_key)
+                raise ApiError(401, "invalid_credentials", "用户名或密码错误")
+            LOGIN_LIMITER.reset(limiter_key)
+            token = auth.new_token()
+            expires_at = auth.iso_in(config.token_ttl)
+            db.purge_expired_tokens(conn, now)
+            db.create_api_token(
+                conn, auth.token_hash(token), int(user["id"]), now, expires_at
+            )
+            db.touch_user_login(conn, int(user["id"]), now)
+        self._send_json(
+            200, {"token": token, "expires_at": expires_at}, head_only=head_only
+        )
+
+    def _api_unlock_request(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        data = self._read_json()
+        device_id = data.get("device_id")
+        if not auth.valid_device_id(device_id):
+            raise ApiError(
+                400,
+                "invalid_device_id",
+                "device_id 必须是 1-128 位字母、数字或 _ . : -",
+            )
+
+        config = self.server.config
+        now = auth.utcnow_iso()
+        expires_at = auth.iso_in(config.unlock_ttl)
+        with db.session(config.db_path) as conn:
+            user = self._require_user(conn)
+            key = ""
+            unlock_id = 0
+            for _ in range(3):
+                key = auth.generate_unlock_key()
+                key_hash = auth.hash_unlock_key(config.pepper, key)
+                try:
+                    unlock_id = db.create_unlock_key(
+                        conn,
+                        key_hash=key_hash,
+                        key_masked=auth.mask_unlock_key(key),
+                        device_id=device_id,
+                        user_id=int(user["user_id"]),
+                        issued_by="user",
+                        now=now,
+                        expires_at=expires_at,
+                    )
+                    break
+                except sqlite3.IntegrityError:
+                    continue
+            else:
+                raise ApiError(500, "key_generation_failed", "解锁密钥生成失败，请重试")
+            del unlock_id  # 响应只暴露 key / expires_at
+        self._send_json(
+            200, {"key": key, "expires_at": expires_at}, head_only=head_only
+        )
+
+    def _api_unlock_verify(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        data = self._read_json()
+        device_id = data.get("device_id")
+        if not auth.valid_device_id(device_id):
+            raise ApiError(400, "invalid_device_id", "device_id 不合法")
+
+        limiter_key = "unlock-verify:" + request.client_ip
+        if VERIFY_LIMITER.is_limited(limiter_key):
+            raise ApiError(429, "too_many_attempts", "尝试次数过多，请稍后再试")
+
+        canonical = auth.normalize_unlock_key(data.get("key"))
+        if canonical is None:
+            VERIFY_LIMITER.record(limiter_key)
+            raise ApiError(
+                400, "invalid_key_format", "密钥格式应为 PR-XXXX-XXXX-XXXX-XXXX"
+            )
+
+        config = self.server.config
+        now = auth.utcnow_iso()
+        with db.session(config.db_path) as conn:
+            row = db.find_unlock_by_hash(
+                conn, auth.hash_unlock_key(config.pepper, canonical), now
+            )
+            if row is None:
+                VERIFY_LIMITER.record(limiter_key)
+                raise ApiError(404, "key_not_found", "解锁密钥不存在")
+            if row["revoked_at"]:
+                raise ApiError(403, "key_revoked", "解锁密钥已被吊销")
+            if row["used_at"]:
+                raise ApiError(403, "key_already_used", "解锁密钥已被使用")
+            if str(row["expires_at"]) <= now:
+                raise ApiError(403, "key_expired", "解锁密钥已过期")
+            if str(row["device_id"]) != device_id:
+                VERIFY_LIMITER.record(limiter_key)
+                raise ApiError(403, "device_mismatch", "密钥与设备不匹配")
+            if not db.mark_unlock_used(conn, int(row["id"]), now, request.client_ip):
+                raise ApiError(403, "key_already_used", "解锁密钥已被使用")
+
+            username = row["username"] or "admin"
+            unlock_id = int(row["id"])
+        self._send_json(
+            200,
+            {"ok": True, "unlock_id": unlock_id, "username": str(username)},
+            head_only=head_only,
+        )
+
+    def _api_packages(self, request: Request, match: Any, head_only: bool) -> None:
+        packages = [public_package(item) for item in self.server.catalog.scan()]
+        self._send_json(200, packages, head_only=head_only)
+
+    def _api_package_download(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        package = self.server.catalog.find(
+            match.group("package_id"), match.group("version")
+        )
+        if package is None:
+            raise ApiError(404, "package_not_found", "应用包不存在")
+        target = self.server.catalog.resolve_path(package)
+        if target is None:
+            raise ApiError(404, "package_not_found", "应用包不存在")
+        try:
+            size = os.path.getsize(target)
+        except OSError:
+            raise ApiError(404, "package_not_found", "应用包不存在")
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header(
+            "Content-Disposition", _content_disposition(str(package.get("filename") or "package"))
+        )
+        self.send_header("Cache-Control", "public, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self._responded = True
+        if head_only or self.command == "HEAD":
+            return
+        try:
+            with open(target, "rb") as handle:
+                while True:
+                    chunk = handle.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    # -- 认证 -------------------------------------------------------------- #
+    def _bearer_token(self) -> Optional[str]:
+        header = self.headers.get("Authorization") or ""
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer":
+            return None
+        token = token.strip()
+        return token or None
+
+    def _require_user(self, conn: Any) -> Any:
+        token = self._bearer_token()
+        if token is None:
+            raise ApiError(
+                401,
+                "missing_token",
+                "缺少 Authorization: Bearer <token>",
+                headers=[("WWW-Authenticate", 'Bearer realm="properos-yun"')],
+            )
+        row = db.find_api_token(conn, auth.token_hash(token), auth.utcnow_iso())
+        if row is None:
+            raise ApiError(
+                401,
+                "invalid_token",
+                "令牌无效或已过期",
+                headers=[("WWW-Authenticate", 'Bearer realm="properos-yun"')],
+            )
+        return row
+
+    # -- 请求体 ------------------------------------------------------------ #
+    def _read_body(self, max_bytes: int) -> bytes:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return b""
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self.close_connection = True
+            raise ApiError(400, "bad_content_length", "Content-Length 不合法")
+        if length < 0:
+            self.close_connection = True
+            raise ApiError(400, "bad_content_length", "Content-Length 不合法")
+        if length > max_bytes:
+            self.close_connection = True
+            raise ApiError(413, "body_too_large", "请求体过大")
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            raise ApiError(400, "incomplete_body", "请求体不完整")
+        return data
+
+    def _read_json(self) -> dict:
+        body = self._read_body(MAX_JSON_BODY)
+        if not body:
+            raise ApiError(400, "empty_body", "请求体必须是 JSON 对象")
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError(400, "invalid_json", "请求体不是合法 JSON")
+        if not isinstance(data, dict):
+            raise ApiError(400, "invalid_json", "请求体必须是 JSON 对象")
+        return data
+
+    def _read_form(self) -> dict:
+        body = self._read_body(MAX_FORM_BODY)
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type and content_type != "application/x-www-form-urlencoded":
+            self.close_connection = True
+            raise ApiError(415, "unsupported_media_type", "后台表单只接受 form-urlencoded")
+        if not body:
+            return {}
+        try:
+            parsed = parse_qs(
+                body.decode("utf-8", "replace"),
+                keep_blank_values=True,
+                max_num_fields=100,
+            )
+        except ValueError:
+            raise ApiError(400, "invalid_form", "表单数据不合法")
+        return {key: values[0] for key, values in parsed.items() if values}
+
+    # -- Cookie ------------------------------------------------------------ #
+    def _parse_cookies(self) -> dict:
+        header = self.headers.get("Cookie")
+        if not header:
+            return {}
+        jar = SimpleCookie()
+        try:
+            jar.load(header)
+        except Exception:
+            return {}
+        return {name: morsel.value for name, morsel in jar.items()}
+
+    def _client_ip(self) -> str:
+        try:
+            config = self.server.config
+        except AttributeError:
+            config = None
+        if config is not None and config.trust_proxy:
+            forwarded = self.headers.get("X-Real-IP") or self.headers.get(
+                "X-Forwarded-For"
+            )
+            if forwarded:
+                return forwarded.split(",")[0].strip()[:64]
+        try:
+            return self.client_address[0]
+        except (AttributeError, IndexError, TypeError):
+            return "unknown"
+
+    # -- 响应 -------------------------------------------------------------- #
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        headers: Optional[list] = None,
+        head_only: bool = False,
+    ) -> None:
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Access-Control-Allow-Origin",
+                         os.environ.get("PROPEROS_CORS_ORIGIN", "*"))
+        self.send_header("Vary", "Origin")
+        for name, value in headers or []:
+            self.send_header(str(name), str(value))
+        self.end_headers()
+        self._responded = True
+        if not head_only and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_admin_response(self, response: admin.Response, head_only: bool) -> None:
+        body: bytes
+        if isinstance(response.body, bytes):
+            body = response.body
+        else:
+            body = str(response.body).encode("utf-8")
+        self.send_response(response.status)
+        self.send_header("Content-Type", response.content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        for name, value in response.headers:
+            self.send_header(str(name), str(value))
+        for cookie in response.cookies:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self._responded = True
+        if not head_only and self.command != "HEAD" and body:
+            self.wfile.write(body)
+
+    def _redirect(self, location: str, cookies: Optional[list] = None) -> None:
+        body = (
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            "<title>ProperOS</title></head><body>"
+            '<p>正在前往 <a href="%s">properos.cn</a> …</p>'
+            "</body></html>" % location
+        ).encode("utf-8")
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for cookie in cookies or []:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self._responded = True
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _safe_json_error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        headers: Optional[list] = None,
+    ) -> None:
+        if self._responded:
+            self.close_connection = True
+            return
+        try:
+            self._send_json(
+                status,
+                {"ok": False, "error": code, "message": message},
+                headers=headers,
+            )
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _safe_admin_error(self, status: int, message: str) -> None:
+        if self._responded:
+            self.close_connection = True
+            return
+        try:
+            self._send_admin_response(admin.error_response(None, status, message), False)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+
+def _content_disposition(filename: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._+-]", "_", filename)[:120] or "package"
+    return 'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (
+        safe,
+        quote(filename, safe=""),
+    )
+
+
+# 路由表：正则 -> 允许的方法 -> Handler 方法名
+API_ROUTES = (
+    (re.compile(r"^/api/v1/register$"), {"POST"}, "_api_register"),
+    (re.compile(r"^/api/v1/login$"), {"POST"}, "_api_login"),
+    (re.compile(r"^/api/v1/unlock/request$"), {"POST"}, "_api_unlock_request"),
+    (re.compile(r"^/api/v1/unlock/verify$"), {"POST"}, "_api_unlock_verify"),
+    (re.compile(r"^/api/v1/store/packages$"), {"GET", "HEAD"}, "_api_packages"),
+    (
+        re.compile(
+            r"^/api/v1/store/packages/(?P<package_id>[^/]+)/(?P<version>[^/]+)/download$"
+        ),
+        {"GET", "HEAD"},
+        "_api_package_download",
+    ),
+)
+
+
+# --------------------------------------------------------------------------- #
+# 启动
+# --------------------------------------------------------------------------- #
+def _ensure_admin_key(conn: Any) -> Optional[str]:
+    """首次启动生成临时管理员密钥；已有记录时绝不重新生成。"""
+    existing = db.get_admin(conn)
+    if existing is not None:
+        if int(existing["must_change"]) == 1:
+            print(
+                "[properos-yun] 提示：后台仍在使用首次生成的临时密钥（must_change=1），"
+                "请尽快登录 /ht_admin 修改。"
+            )
+        return None
+    key = auth.generate_temp_admin_key()
+    db.set_admin_key(conn, auth.hash_password(key), True, auth.utcnow_iso())
+    return key
+
+
+def _print_startup(
+    config: Config, port: int, temp_key: Optional[str], reset: bool = False
+) -> None:
+    url = "http://%s:%d/ht_admin" % (config.host, port)
+    print("", flush=True)
+    print("=" * 78, flush=True)
+    print("  ProperOS Yun %s —— 云服务后端" % VERSION, flush=True)
+    print("-" * 78, flush=True)
+    print("  监听地址 : %s:%d" % (config.host, port), flush=True)
+    print("  后台入口 : %s" % url, flush=True)
+    if config.host in ("0.0.0.0", "::", ""):
+        print("  本机入口 : http://127.0.0.1:%d/ht_admin" % port, flush=True)
+    print("  数据库   : %s" % config.db_path, flush=True)
+    print("  应用包   : %s" % config.packages_dir, flush=True)
+    if temp_key:
+        print("-" * 78, flush=True)
+        if reset:
+            print("  已按 --reset-admin-key 重置管理密钥（must_change=1）", flush=True)
+        else:
+            print("  !!! 首次启动：已生成临时管理密钥（must_change=1） !!!", flush=True)
+        print("  临时密钥 : %s" % temp_key, flush=True)
+        print("  该密钥登录后必须立即修改；数据库只保存其哈希，", flush=True)
+        print("  进程重启不会重新生成。请勿让本横幅留在公开日志中。", flush=True)
+    print("=" * 78, flush=True)
+    print(
+        "[properos-yun] listening on http://%s:%d (db=%s)"
+        % (config.host, port, config.db_path),
+        flush=True,
+    )
+
+
+def _install_signal_handlers(server: YunServer) -> None:
+    def _shutdown(signum: int, frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for name in ("SIGTERM", "SIGINT"):
+        signal_name = getattr(signal, name, None)
+        if signal_name is not None:
+            try:
+                signal.signal(signal_name, _shutdown)
+            except (OSError, ValueError):
+                pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="ProperOS Yun 云端后端（API + /ht_admin 管理后台）"
+    )
+    parser.add_argument("--host", help="覆盖 HOST 环境变量")
+    parser.add_argument("--port", type=int, help="覆盖 PORT 环境变量")
+    parser.add_argument("--db", help="覆盖 PROPEROS_DB 环境变量")
+    parser.add_argument(
+        "--reset-admin-key",
+        action="store_true",
+        help="重新生成临时管理密钥（must_change=1），用于密钥遗失时恢复",
+    )
+    return parser
+
+
+def main(argv: Optional[list] = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = Config.from_env()
+    if args.host:
+        config.host = args.host
+    if args.port is not None:
+        config.port = args.port
+    if args.db:
+        config.db_path = os.path.abspath(args.db)
+
+    db.init_db(config.db_path)
+
+    with db.session(config.db_path) as conn:
+        pepper_env = (os.environ.get("PROPEROS_PEPPER") or "").strip()
+        if pepper_env:
+            if len(pepper_env) < 16:
+                print(
+                    "[properos-yun] PROPEROS_PEPPER 至少需要 16 个字符", flush=True
+                )
+                return 2
+            pepper = pepper_env
+        else:
+            pepper = db.get_or_create_secret(
+                conn, "unlock_pepper", lambda: secrets.token_hex(32)
+            )
+        config.pepper = pepper
+
+        temp_key: Optional[str] = None
+        reset = False
+        if args.reset_admin_key:
+            temp_key = auth.generate_temp_admin_key()
+            db.set_admin_key(
+                conn, auth.hash_password(temp_key), True, auth.utcnow_iso()
+            )
+            reset = True
+        elif config.bootstrap_admin_key:
+            if not auth.valid_admin_key(config.bootstrap_admin_key):
+                print(
+                    "[properos-yun] PROPEROS_BOOTSTRAP_ADMIN_KEY 不合法"
+                    "（12~128 位、无空白）",
+                    flush=True,
+                )
+                return 2
+            if db.get_admin(conn) is None:
+                temp_key = config.bootstrap_admin_key
+                db.set_admin_key(
+                    conn, auth.hash_password(temp_key), True, auth.utcnow_iso()
+                )
+        else:
+            temp_key = _ensure_admin_key(conn)
+
+    catalog = PackageCatalog(config.packages_dir)
+    try:
+        server = YunServer(
+            (config.host, config.port), Handler, config, catalog, pepper
+        )
+    except OSError as exc:
+        print(
+            "[properos-yun] 无法监听 %s:%d：%s"
+            % (config.host, config.port, exc),
+            flush=True,
+        )
+        return 1
+
+    actual_port = int(server.server_address[1])
+    _print_startup(config, actual_port, temp_key, reset=reset)
+    _install_signal_handlers(server)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print("[properos-yun] 已停止。", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

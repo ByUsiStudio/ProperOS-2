@@ -1,0 +1,12 @@
+# 运行时数据（不要提交）
+properos.db
+properos.db-wal
+properos.db-shm
+*.sqlite3
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 本地测试残留
+.pytest_cache/
