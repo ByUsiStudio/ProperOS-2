@@ -35,6 +35,16 @@ function copyDir(from, to) {
   fs.writeFileSync(path.join(OUT, 'index.html'), html);
   copyDir(path.join(ROOT, 'public/assets'), path.join(OUT, 'assets'));
 
+  // 账户入口（对接 yunserverapi.properos.cn）
+  const accountHtml = path.join(ROOT, 'account.html');
+  if (fs.existsSync(accountHtml)) {
+    fs.copyFileSync(accountHtml, path.join(OUT, 'account.html'));
+  }
+  const accountJs = path.join(ROOT, 'assets/account.js');
+  if (fs.existsSync(accountJs)) {
+    fs.copyFileSync(accountJs, path.join(OUT, 'assets/account.js'));
+  }
+
   console.log('已导出静态站点：' + OUT);
   console.log('  index.html');
   console.log('  assets/（style.css、app.js、img/）');
