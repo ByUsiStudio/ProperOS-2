@@ -468,7 +468,7 @@ static void layout(void)
 
 /* ---------------- 绘制：状态栏 ---------------- */
 
-static void draw_status_bar(void)
+static void draw_status_bar(int interactive)
 {
     int W = D.W, h = D.status_h;
     time_t t = time(NULL);
@@ -508,7 +508,8 @@ static void draw_status_bar(void)
     if (D.dnd_on) { gfx_icon(&D.g, "dnd", rx - isz * 2, h / 2 - isz, isz * 2, 0xE8EDF7); rx -= isz * 2 + 6; }
     if (D.bt_on) { gfx_icon(&D.g, "bluetooth", rx - isz * 2, h / 2 - isz, isz * 2, 0xE8EDF7); rx -= isz * 2 + 6; }
 
-    if (ui_hit(&D.u, W - 180, 0, 180, h)) D.screen = SC_QS;
+    /* 浮层打开时只绘制不消费点击，否则会把快捷设置里的按钮点击吞掉 */
+    if (interactive && ui_hit(&D.u, W - 180, 0, 180, h)) D.screen = SC_QS;
 }
 
 /* ---------------- 绘制：图标 ---------------- */
@@ -539,6 +540,8 @@ static void fill_wallpaper(void)
             return;
         }
     }
+    /* 分配失败（大屏 + 低内存）时退回每帧重画，不能 memcpy(NULL) */
+    if (!D.wall) { draw_wallpaper(); return; }
     memcpy(D.g.buf, D.wall, (size_t)W * (size_t)H * 4);
 }
 
@@ -547,7 +550,7 @@ static void draw_home(int interactive)
     int W = D.W;
 
     fill_wallpaper();
-    draw_status_bar();
+    draw_status_bar(interactive);
 
     /* 图标网格垂直居中：单页按实际行数，多页按满格，避免滑动时上下跳动 */
     int rows_used = (D.npages == 1) ? (D.napps + D.cols - 1) / D.cols : D.rows;
@@ -769,6 +772,18 @@ typedef struct {
     const char *key;
 } tile_t;
 
+/* 追加 "key=value\n"；缓冲区满时只截断，绝不让 used 超过容量。
+ * 旧代码直接把 snprintf 的「理想长度」累加到 used，文件超过 4 KB 后
+ * sizeof(out) - used 会无符号回绕，随后 out + used 越界写栈。 */
+static void conf_append(char *out, size_t cap, size_t *used, const char *k, const char *v)
+{
+    if (*used + 1 >= cap) return;
+    int n = snprintf(out + *used, cap - *used, "%s=%s\n", k, v);
+    if (n < 0) return;
+    if ((size_t)n >= cap - *used) *used = cap - 1;
+    else *used += (size_t)n;
+}
+
 static void set_conf(const char *key, int v)
 {
     char p[256];
@@ -789,15 +804,15 @@ static void set_conf(const char *key, int v)
             if (!eq) continue;
             *eq = '\0';
             if (!strcmp(ln, key)) {
-                used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", key, val);
+                conf_append(out, sizeof(out), &used, key, val);
                 replaced = 1;
             } else {
-                used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", ln, eq + 1);
+                conf_append(out, sizeof(out), &used, ln, eq + 1);
             }
         }
         free(txt);
     }
-    if (!replaced) used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", key, val);
+    if (!replaced) conf_append(out, sizeof(out), &used, key, val);
 
     char dir[256];
     snprintf(dir, sizeof(dir), "%s", p);
