@@ -3,7 +3,7 @@
   "name": "时钟",
   "version": "25.0.0",
   "icon": "clock",
-  "color": "#E8A33D",
+  "color": "#6FC7C0",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "时间、世界时钟、闹钟与秒表",
   "entry": "ui/main.json",

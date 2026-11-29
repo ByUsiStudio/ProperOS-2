@@ -3,7 +3,7 @@
   "name": "应用商店",
   "version": "25.0.0",
   "icon": "store",
-  "color": "#7C4DFF",
+  "color": "#7FB8E8",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "已安装应用与本地安装包",
   "entry": "ui/main.json",

@@ -3,7 +3,7 @@
   "name": "终端",
   "version": "25.0.0",
   "icon": "terminal",
-  "color": "#1F232B",
+  "color": "#6FC7C0",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "真实 PTY 终端",
   "entry": "ui/main.json",

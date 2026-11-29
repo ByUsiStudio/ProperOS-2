@@ -3,7 +3,7 @@
   "name": "设置",
   "version": "25.0.0",
   "icon": "settings",
-  "color": "#5B6470",
+  "color": "#8FD9B6",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "真实硬件状态与控制",
   "entry": "ui/main.json",

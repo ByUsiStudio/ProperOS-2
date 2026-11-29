@@ -3,7 +3,7 @@
   "name": "文件",
   "version": "25.0.0",
   "icon": "files",
-  "color": "#E95420",
+  "color": "#7BCFA6",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "真实文件系统浏览",
   "entry": "ui/main.json",

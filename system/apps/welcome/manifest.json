@@ -3,7 +3,7 @@
   "name": "欢迎使用",
   "version": "25.0.0",
   "icon": "chip",
-  "color": "#3E7BFF",
+  "color": "#7BCFA6",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "本机信息与上手引导",
   "entry": "ui/main.json",

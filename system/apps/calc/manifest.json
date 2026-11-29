@@ -3,7 +3,7 @@
   "name": "计算器",
   "version": "25.0.0",
   "icon": "calc",
-  "color": "#E95420",
+  "color": "#7FB8E8",
   "developer": "ByUsi Studio · 北啊呢",
   "summary": "四则运算",
   "entry": "ui/main.json",
