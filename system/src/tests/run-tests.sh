@@ -27,4 +27,13 @@ build_run json    "$ROOT/jspk/json.c"
 build_run inflate "$ROOT/jspk/inflate.c"
 build_run zip     "$ROOT/jspk/zip.c" "$ROOT/jspk/inflate.c"
 
+# 解析器冒烟 fuzz：默认关闭（耗时约数秒），FUZZ=1 打开
+if [ "${FUZZ:-0}" = 1 ]; then
+    echo "== fuzz-smoke"
+    "$CC" "${FLAGS[@]}" "-I$ROOT/common" "-I$ROOT/jspk" \
+        -o "$OUT/fuzz-smoke" "$HERE/fuzz-smoke.c" \
+        "$ROOT/jspk/json.c" "$ROOT/jspk/inflate.c" "$ROOT/jspk/zip.c"
+    "$OUT/fuzz-smoke"
+fi
+
 echo "All tests passed."

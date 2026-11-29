@@ -120,11 +120,14 @@ const zip_ent_t *zip_find(const zip_t *z, const char *name)
 
 int zip_read(const zip_t *z, const zip_ent_t *e, uint8_t **out, size_t *outlen)
 {
-    if (!e || e->off + 30 > z->len || rd32(z->data + e->off) != 0x04034b50u) return -1;
+    /* off 是 32 位字段：先提升到 64 位再判界，否则 0xFFFFFFF0 + 30
+     * 会回绕成 14，随后的 rd32 读到几 GB 之外。 */
+    if (!e || (uint64_t)e->off + 30 > (uint64_t)z->len) return -1;
+    if (rd32(z->data + e->off) != 0x04034b50u) return -1;
     uint16_t nlen = rd16(z->data + e->off + 26);
     uint16_t elen = rd16(z->data + e->off + 28);
     size_t start = (size_t)e->off + 30 + nlen + elen;
-    if (start + e->csize > z->len) return -1;
+    if ((uint64_t)start + e->csize > (uint64_t)z->len) return -1;
 
     /* 解压上限：包文件本身限 16 MiB，但压缩比可能极高（zip bomb）。
      * 应用包里的 JSON/UI 远小于此值。 */

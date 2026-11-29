@@ -188,6 +188,9 @@ static void clear_all(term_t *t)
 static void scroll_up(term_t *t, int n)
 {
     if (n <= 0) return;
+    /* 一次最多滚一屏：CSI 参数来自不可信终端输出，参数过大时逐行
+     * memmove 会把主循环卡死数分钟。 */
+    if (n > t->rows) n = t->rows;
     if (t->scroll_top == 0 && t->scroll_bot == t->rows - 1) {
         for (int i = 0; i < n; i++) {
             if (t->hist_top + t->rows < TERM_HIST) {
@@ -350,6 +353,12 @@ static void erase_line(term_t *t, int mode)
 
 static void csi_dispatch(term_t *t, char final)
 {
+    /* 参数统一钳到 0..9999：解析阶段已防溢出，这里再兜一层，
+     * 避免负值/超大值参与 memmove 长度计算。 */
+    for (int i = 0; i < t->nparams; i++) {
+        if (t->params[i] < 0) continue;
+        if (t->params[i] > 9999) t->params[i] = 9999;
+    }
     switch (final) {
     case 'A':
         t->cy -= pget(t, 0, 1);
@@ -525,7 +534,9 @@ void term_feed(term_t *t, const void *data, size_t n)
         if (t->st == 2) {           /* CSI */
             if (c >= '0' && c <= '9') {
                 if (!t->pset) { t->pcur = 0; t->pset = 1; }
-                t->pcur = t->pcur * 10 + (c - '0');
+                /* 不限幅会整数溢出成负数，随后被当成超大操作数 */
+                if (t->pcur < 100000) t->pcur = t->pcur * 10 + (c - '0');
+                if (t->pcur > 99999) t->pcur = 99999;
             } else if (c == ';' || c == ':') {
                 if (t->nparams < 16) t->params[t->nparams++] = t->pset ? t->pcur : -1;
                 t->pcur = -1;
@@ -773,10 +784,14 @@ void term_send(term_t *t, const void *data, size_t n)
 {
     if (!t || t->fd < 0 || t->exited) return;
     const char *p = data;
+    int retries = 0;
     while (n > 0) {
         ssize_t w = write(t->fd, p, n);
-        if (w > 0) { p += w; n -= (size_t)w; continue; }
+        if (w > 0) { p += w; n -= (size_t)w; retries = 0; continue; }
         if (w < 0 && (errno == EAGAIN || errno == EINTR)) {
+            /* pty 输入缓冲满时不能无限重试（主循环会永久卡住）；
+             * 最多等约 100ms，之后丢弃剩余输入。 */
+            if (++retries > 50) break;
             struct timespec ts = { 0, 2000000 };
             nanosleep(&ts, NULL);
             continue;

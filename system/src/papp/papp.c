@@ -188,6 +188,22 @@ static int do_install(const char *pkg)
     snprintf(olddir, sizeof(olddir), "%s.old", dest);
     run_shell(xasprintf("rm -rf '%s'", olddir));
     int had_old = dir_exists(dest);
+
+    /* 升级时把用户数据 /data、/home 先挪进新目录，否则换完删旧目录
+     * 会把应用私有数据一起删掉（旧实现就是这样）。 */
+    if (had_old) {
+        static const char *keep[] = { "data", "home" };
+        for (size_t ki = 0; ki < ARRAY_LEN(keep); ki++) {
+            char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+            snprintf(from, sizeof(from), "%s/%s", dest, keep[ki]);
+            snprintf(to, sizeof(to), "%s/%s", newdir, keep[ki]);
+            if (!dir_exists(from)) continue;
+            if (dir_exists(to)) run_shell(xasprintf("rm -rf '%s'", to));
+            if (rename(from, to) < 0)
+                warn("保留 %s 失败: %s", from, strerror(errno));
+        }
+    }
+
     if (had_old && rename(dest, olddir) < 0) {
         err("备份旧版本失败: %s", strerror(errno));
         goto out;

@@ -57,7 +57,6 @@ slots=a,b
 default_slot=a
 max_tries=3
 verify=1
-max_tries=3
 EOF
 cat > "$WORK/slotstate" <<'EOF'
 active=a

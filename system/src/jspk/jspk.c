@@ -675,12 +675,15 @@ static void do_native(app_t *a, const char *op, const char *arg, const char *arg
 static void run_shell_cmd(const char *cmd)
 {
     if (!cmd || !cmd[0]) return;
+    /* 双 fork：避免每次动作留下僵尸进程 */
     pid_t pid = fork();
     if (pid == 0) {
+        if (fork() > 0) _exit(0);
         setsid();
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
+    if (pid > 0) { int st = 0; waitpid(pid, &st, 0); }
 }
 
 /* 打开链接：不经过 shell，URL 里的引号/分号不会被解释成命令。
@@ -691,10 +694,12 @@ static void open_url(const char *u)
     if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return;
     pid_t pid = fork();
     if (pid == 0) {
+        if (fork() > 0) _exit(0);
         setsid();
         execlp("xdg-open", "xdg-open", u, (char *)NULL);
         _exit(127);
     }
+    if (pid > 0) { int st = 0; waitpid(pid, &st, 0); }
 }
 
 /* 简易表达式：支持 + - * / 与小数，供计算器使用 */
@@ -935,19 +940,22 @@ static int wrap_lines(const char *s, int maxw, int px)
 {
     if (!s || !maxw) return 1;
     int lines = 1, w = 0;
-    while (*s) {
+    /* 剩余长度在循环外算一次：每字符 strlen 会让长文本测量变成 O(n²) */
+    size_t remain = strlen(s);
+    while (remain > 0) {
         const char *q = s;
         unsigned char c = (unsigned char)*q;
         int bytes = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : 4;
         /* 末尾可能是被截断的多字节序列：不能越过 NUL 继续读 */
-        if ((size_t)bytes > strlen(q)) bytes = 1;
+        if ((size_t)bytes > remain) bytes = 1;
         char tmp[8] = {0};
         memcpy(tmp, q, (size_t)bytes);
-        if (tmp[0] == '\n') { lines++; w = 0; s += 1; continue; }
+        if (tmp[0] == '\n') { lines++; w = 0; s += 1; remain--; continue; }
         int adv = px_w(tmp, px);
         if (w + adv > maxw) { lines++; w = 0; }
         w += adv;
         s += bytes;
+        remain -= (size_t)bytes;
         if (lines > 200) break;
     }
     return lines;

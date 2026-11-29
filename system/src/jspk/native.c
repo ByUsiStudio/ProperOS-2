@@ -168,6 +168,7 @@ static int run_capture(char *const argv[], char *out, size_t n, int timeout_ms)
     int pfd[2];
     if (pipe(pfd) < 0) return -1;
     pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
         close(pfd[0]);
         dup2(pfd[1], 1);
@@ -207,17 +208,23 @@ static int run_capture(char *const argv[], char *out, size_t n, int timeout_ms)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* 双 fork：中间进程立刻退出并被回收，孙进程交给 init，避免每次
+ * 启动应用/重启都留下一个僵尸。成功返回 0。 */
 static pid_t spawn_bg(char *const argv[])
 {
     pid_t pid = fork();
+    if (pid < 0) return -1;
     if (pid == 0) {
+        if (fork() > 0) _exit(0);
         setsid();
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
         execvp(argv[0], argv);
         _exit(127);
     }
-    return pid;
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return 0;
 }
 
 /* 有界追加：snprintf 返回的是“理想长度”，超过容量时必须截断而不是累加 */
