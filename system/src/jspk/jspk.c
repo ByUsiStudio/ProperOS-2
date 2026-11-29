@@ -3,7 +3,7 @@
  * 一个 .jspk 是 ZIP 容器：
  *   manifest.json   应用元信息（id/name/icon/color/entry/permissions）
  *   ui 目录下的 json  声明式界面（页面、控件、动作）
- *   res/*           资源（可选）
+ *   res/ 目录        资源（可选）
  *
  * 运行时负责：读包 → 解析界面 → 渲染 → 处理触摸 → 执行动作 → 持久化状态。
  * 这样系统应用（设置、文件、时钟、计算器…）全部以 .jspk 交付，
@@ -1403,7 +1403,6 @@ static int draw_widget(app_t *a, jval_t *w, int x, int y, int cw, int top, int b
                 int isz = DP(15);
                 gfx_icon(&a->g, ic, cx + DP(7), cy + DP(6), isz, fg);
             }
-            int sub_h = sub ? FS_TINY + DP(2) : 0;
             int sub_y = cy + cell - DP(8) - FS_TINY;
             int title_y = sub_y - DP(2) - FS_SMALL;
             if (ic && ic[0])
