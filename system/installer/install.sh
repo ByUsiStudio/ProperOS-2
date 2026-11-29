@@ -529,8 +529,9 @@ do_install() {
     local dtype
     dtype=$(lsblk -dno TYPE "$DISK" 2>/dev/null || true)
     [ "$dtype" = "disk" ] || die "Not a whole disk: $DISK (type=${dtype:-unknown})"
-    if findmnt -no SOURCE "$DISK" >/dev/null 2>&1; then
-        die "Target disk is mounted: $DISK"
+    # 任意分区已挂载都拒绝（不能只看整盘节点）
+    if [ -n "$(lsblk -nlo MOUNTPOINT "$DISK" 2>/dev/null | tr -d '[:space:]')" ]; then
+        die "Target disk has mounted partitions: $DISK"
     fi
     local rootsrc
     rootsrc=$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[.*//')
