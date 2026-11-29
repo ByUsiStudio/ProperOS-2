@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <pwd.h>
+#include <grp.h>
 #include <ctype.h>
 #include <linux/capability.h>
 
