@@ -254,6 +254,29 @@ static void mkdir_p(const char *path)
     mkdir(tmp, 0755);
 }
 
+/* 应用 ID 会拼进 /data/home/.config/<id>/ 路径，来自不可信 manifest，
+ * 必须限制字符集，否则可以 ../ 穿越到其它应用甚至 /etc。 */
+static int valid_app_id(const char *id)
+{
+    if (!id || !*id) return 0;
+    size_t n = strlen(id);
+    if (n > 96 || id[0] == '.') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return strstr(id, "..") == NULL;
+}
+
+/* 包内相对路径：不允许绝对路径与 .. */
+static int valid_rel_path(const char *p)
+{
+    if (!p || !*p || p[0] == '/') return 0;
+    return strstr(p, "..") == NULL;
+}
+
 static void state_path(char *out, size_t n, const char *id)
 {
     snprintf(out, n, "/data/home/.config/%s/state.conf", id);
@@ -285,6 +308,17 @@ static const char *kv_file_get(const char *path, const char *key, char *out, siz
     return res;
 }
 
+/* 有界追加：snprintf 返回的是“理想长度”，超过缓冲区时若继续累加，
+ * sizeof(out)-used 会无符号回绕并把整行写到栈外。 */
+static void kv_append(char *out, size_t cap, size_t *used, const char *k, const char *v)
+{
+    if (*used + 1 >= cap) return;
+    int w = snprintf(out + *used, cap - *used, "%s=%s\n", k, v);
+    if (w < 0) return;
+    if ((size_t)w >= cap - *used) *used = cap - 1;
+    else *used += (size_t)w;
+}
+
 static void kv_file_set(const char *path, const char *key, const char *val)
 {
     size_t len = 0;
@@ -301,16 +335,16 @@ static void kv_file_set(const char *path, const char *key, const char *val)
             if (eq) {
                 *eq = '\0';
                 if (!strcmp(ln, key)) {
-                    used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", key, val);
+                    kv_append(out, sizeof(out), &used, key, val);
                     replaced = 1;
                     continue;
                 }
-                used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", ln, eq + 1);
+                kv_append(out, sizeof(out), &used, ln, eq + 1);
             }
         }
         free(txt);
     }
-    if (!replaced) used += (size_t)snprintf(out + used, sizeof(out) - used, "%s=%s\n", key, val);
+    if (!replaced) kv_append(out, sizeof(out), &used, key, val);
 
     char d[256];
     snprintf(d, sizeof(d), "%s", path);
@@ -649,6 +683,20 @@ static void run_shell_cmd(const char *cmd)
     }
 }
 
+/* 打开链接：不经过 shell，URL 里的引号/分号不会被解释成命令。
+ * 只接受 http(s)，其余丢弃。 */
+static void open_url(const char *u)
+{
+    if (!u) return;
+    if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        execlp("xdg-open", "xdg-open", u, (char *)NULL);
+        _exit(127);
+    }
+}
+
 /* 简易表达式：支持 + - * / 与小数，供计算器使用 */
 static double eval_expr(const char *s, int *ok)
 {
@@ -763,10 +811,8 @@ static void do_action_obj(app_t *a, jval_t *act)
         else toast(a, "该应用没有执行命令的权限");
     } else if (!strcmp(type, "url")) {
         const char *u = json_str(json_get(act, "url"), "");
-        if (a->allow_url && u[0]) {
-            char cmd[512];
-            snprintf(cmd, sizeof(cmd), "properos-shell --open-url '%s' >/dev/null 2>&1 &", u);
-            run_shell_cmd(cmd);
+        if (a->allow_url && (!strncmp(u, "http://", 7) || !strncmp(u, "https://", 8))) {
+            open_url(u);
         } else {
             toast(a, u[0] ? u : "链接为空");
         }
@@ -876,6 +922,15 @@ static void widget_activate(app_t *a, jval_t *w)
 
 static int px_w(const char *s, int px) { return gfx_text_w_px(s, px); }
 
+/* 界面 JSON 里的 cols 是除数，0/负数会直接 SIGFPE；过大也只是浪费 */
+static int clamp_cols(int v, int def)
+{
+    if (v < 1) v = def;
+    if (v < 1) v = 1;
+    if (v > 16) v = 16;
+    return v;
+}
+
 static int wrap_lines(const char *s, int maxw, int px)
 {
     if (!s || !maxw) return 1;
@@ -884,13 +939,15 @@ static int wrap_lines(const char *s, int maxw, int px)
         const char *q = s;
         unsigned char c = (unsigned char)*q;
         int bytes = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : 4;
+        /* 末尾可能是被截断的多字节序列：不能越过 NUL 继续读 */
+        if ((size_t)bytes > strlen(q)) bytes = 1;
         char tmp[8] = {0};
-        memcpy(tmp, q, (size_t)(bytes < 8 ? bytes : 1));
+        memcpy(tmp, q, (size_t)bytes);
         if (tmp[0] == '\n') { lines++; w = 0; s += 1; continue; }
         int adv = px_w(tmp, px);
         if (w + adv > maxw) { lines++; w = 0; }
         w += adv;
-        s += bytes < 8 ? bytes : 1;
+        s += bytes;
         if (lines > 200) break;
     }
     return lines;
@@ -933,7 +990,7 @@ static int measure_widget(app_t *a, jval_t *w, int cw)
         return inner + title + 32;
     }
     if (!strcmp(t, "grid")) {
-        int cols = json_int(json_get(w, "cols"), a->wide ? 6 : 4);
+        int cols = clamp_cols(json_int(json_get(w, "cols"), a->wide ? 6 : 4), a->wide ? 6 : 4);
         int items = json_len(json_get(w, "items"));
         int cell = DP(json_int(json_get(w, "cell"), a->wide ? 48 : 50));
         if (json_str(json_get(w, "src"), NULL)) {
@@ -948,7 +1005,7 @@ static int measure_widget(app_t *a, jval_t *w, int cw)
         return rows * cell + DP(8);
     }
     if (!strcmp(t, "tiles")) {
-        int cols = json_int(json_get(w, "cols"), 2);
+        int cols = clamp_cols(json_int(json_get(w, "cols"), 2), 2);
         int items = json_len(json_get(w, "items"));
         int rows = (items + cols - 1) / cols;
         return rows * (DP(json_int(json_get(w, "cell"), 46)) + DP(6)) + DP(5);
@@ -1263,7 +1320,7 @@ static int draw_widget(app_t *a, jval_t *w, int x, int y, int cw, int top, int b
     }
 
     if (!strcmp(t, "grid")) {
-        int cols = json_int(json_get(w, "cols"), a->wide ? 6 : 4);
+        int cols = clamp_cols(json_int(json_get(w, "cols"), a->wide ? 6 : 4), a->wide ? 6 : 4);
         int cell = DP(json_int(json_get(w, "cell"), a->wide ? 48 : 50));
         int icon = DP(json_int(json_get(w, "icon"), 24));
         int nsrc = 0;
@@ -1309,7 +1366,7 @@ static int draw_widget(app_t *a, jval_t *w, int x, int y, int cw, int top, int b
     }
 
     if (!strcmp(t, "tiles")) {
-        int cols = json_int(json_get(w, "cols"), 2);
+        int cols = clamp_cols(json_int(json_get(w, "cols"), 2), 2);
         int cell = DP(json_int(json_get(w, "cell"), 46));
         int gap = DP(6);
         int tw = (cw - gap * (cols - 1)) / cols;
@@ -1746,6 +1803,8 @@ static int load_package(app_t *a, const char *path)
         if (!a->man) return -1;
         snprintf(a->entry, sizeof(a->entry), "%s",
                  json_str(json_get(a->man, "entry"), "ui/main.json"));
+        /* entry 必须是包内相对路径，不能借 ../ 读出包目录 */
+        if (!valid_rel_path(a->entry)) return -1;
         snprintf(manpath, sizeof(manpath), "%s/%s", path, a->entry);
         txt = read_text(manpath, &len);
         if (!txt) return -1;
@@ -1764,6 +1823,7 @@ static int load_package(app_t *a, const char *path)
 
         snprintf(a->entry, sizeof(a->entry), "%s",
                  json_str(json_get(a->man, "entry"), "ui/main.json"));
+        if (!valid_rel_path(a->entry)) return -1;
         e = zip_find(&a->zip, a->entry);
         if (!e) return -1;
         out = NULL;
@@ -1774,6 +1834,8 @@ static int load_package(app_t *a, const char *path)
     }
 
     snprintf(a->id, sizeof(a->id), "%s", json_str(json_get(a->man, "id"), "unknown"));
+    /* id 决定状态文件路径，非法 id 直接拒绝整个应用 */
+    if (!valid_app_id(a->id)) return -1;
     snprintf(a->name, sizeof(a->name), "%s", json_str(json_get(a->man, "name"), "应用"));
     snprintf(a->icon, sizeof(a->icon), "%s", json_str(json_get(a->man, "icon"), "store"));
     snprintf(a->developer, sizeof(a->developer), "%s",

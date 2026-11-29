@@ -20,6 +20,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,6 +218,18 @@ static pid_t spawn_bg(char *const argv[])
         _exit(127);
     }
     return pid;
+}
+
+/* 有界追加：snprintf 返回的是“理想长度”，超过容量时必须截断而不是累加 */
+static void sb_add(char *out, size_t cap, size_t *used, const char *fmt, ...)
+{
+    if (*used + 1 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(out + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (w < 0) return;
+    *used += ((size_t)w < cap - *used) ? (size_t)w : (cap - *used - 1);
 }
 
 /* 音频状态（实现在下方） */
@@ -507,10 +520,15 @@ static int wav_info(const char *path, int *rate, int *ch, int *bits, long *data_
             *data_off = lseek(fd, 0, SEEK_CUR);
             *data_len = sz;
             close(fd);
-            if (fmt != 1 || *ch <= 0 || *rate <= 0) return 0;
+            if (fmt != 1) return 0;
+            /* 文件头字段不可信：先做范围校验，再用 64 位算除数。
+             * 旧实现 *rate * *ch * 2 用 int 相乘，rate=0x40000000 时回绕成 0。 */
+            if (*ch < 1 || *ch > 8 || *rate < 4000 || *rate > 384000) return 0;
             if (*bits != 16) return 0;
+            long long divisor = (long long)(*rate) * (*ch) * 2;
+            if (divisor <= 0) return 0;
             long long bytes = (*data_len > 0) ? *data_len : 0;
-            *seconds = (int)(bytes / (long long)(*rate * *ch * 2));
+            *seconds = (int)(bytes / divisor);
             return 1;
         } else {
             lseek(fd, sz + (sz & 1), SEEK_CUR);
@@ -849,7 +867,9 @@ static int src_pkg_apps(const char *arg, nvi_t *out, int max)
             nvi_t *it = &out[n];
             memset(it, 0, sizeof(*it));
             snprintf(it->title, sizeof(it->title), "%s", de->d_name);
-            if (l >= 6) it->title[l - 5] = '\0';
+            /* 用截断后的长度索引：de->d_name 最长 255，title 只有 128 */
+            size_t tl = strlen(it->title);
+            if (tl >= 6) it->title[tl - 5] = '\0';
             /* 包是 ZIP，manifest.json 不在偏移 0，用文件名做标题，副标题给真实大小与路径 */
             char sz[32];
             fmt_size((long long)st.st_size, sz, sizeof(sz));
@@ -1062,7 +1082,8 @@ static int src_sms_threads(const char *arg, nvi_t *out, int max)
         nvi_t *it = &out[n++];
         memset(it, 0, sizeof(*it));
         snprintf(it->title, sizeof(it->title), "%s", de->d_name);
-        it->title[l - 4] = '\0';
+        size_t tl = strlen(it->title);
+        if (tl > 4) it->title[tl - 4] = '\0';
         snprintf(it->sub, sizeof(it->sub), "%s%s", strcmp(dir, "out") ? "" : "我: ", text);
         char wh[32];
         fmt_when((time_t)ts, wh, sizeof(wh));
@@ -1229,11 +1250,11 @@ static int act_clock_toggle(const char *hm, char *msg, size_t n)
         if (sscanf(l, "%7[^|]|%3[^|]|%31[^\n]", h, on, lb) >= 2 && !strcmp(h, hm)) {
             int nv = strcmp(on, "1") ? 1 : 0;
             now_on = nv;
-            used += (size_t)snprintf(out + used, sizeof(out) - used, "%s|%d|%s\n", h, nv, lb);
+            sb_add(out, sizeof(out), &used, "%s|%d|%s\n", h, nv, lb);
             found = 1;
             continue;
         }
-        used += (size_t)snprintf(out + used, sizeof(out) - used, "%s\n", l);
+        sb_add(out, sizeof(out), &used, "%s\n", l);
     }
     if (!found) { snprintf(msg, n, "没有这个闹钟"); return 0; }
     wr_file(P_ALARMS, out);
@@ -1311,7 +1332,19 @@ static int act_camera_snap(const char *dev, char *msg, size_t n)
         close(fd);
         return 0;
     }
-    int w = (int)fmt.fmt.pix.width, h = (int)fmt.fmt.pix.height;
+    /* 驱动可以拒绝/改写格式：必须确认真的拿到 YUYV，并按 bytesperline 取行 */
+    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV ||
+        fmt.fmt.pix.width < 2 || fmt.fmt.pix.height < 1 ||
+        fmt.fmt.pix.width > 4096 || fmt.fmt.pix.height > 4096) {
+        snprintf(msg, n, "设备返回了不支持的像素格式");
+        close(fd);
+        return 0;
+    }
+    int w = (int)fmt.fmt.pix.width & ~1;   /* YUYV 按 2 像素一组 */
+    int h = (int)fmt.fmt.pix.height;
+    size_t bpl = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : (size_t)w * 2;
+    if (bpl < (size_t)w * 2) bpl = (size_t)w * 2;
+    size_t need = bpl * (size_t)h;
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -1355,7 +1388,7 @@ static int act_camera_snap(const char *dev, char *msg, size_t n)
         usleep(50000);
     }
     ioctl(fd, VIDIOC_STREAMOFF, &type);
-    if (got < 0 || !buf[got]) {
+    if (got < 0 || got >= 4 || got >= (int)req.count || !buf[got]) {
         snprintf(msg, n, "没有取到画面");
         for (unsigned i = 0; i < req.count && i < 4; i++)
             if (buf[i]) munmap(buf[i], blen[i]);
@@ -1378,19 +1411,34 @@ static int act_camera_snap(const char *dev, char *msg, size_t n)
         close(fd);
         return 0;
     }
+    if (blen[got] < need) {
+        snprintf(msg, n, "采集缓冲小于一帧（%zu < %zu）", blen[got], need);
+        fclose(f);
+        for (unsigned i = 0; i < req.count && i < 4; i++)
+            if (buf[i]) munmap(buf[i], blen[i]);
+        close(fd);
+        return 0;
+    }
+
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     const unsigned char *p = buf[got];
-    for (int i = 0; i < w * h; i++) {
-        int y0 = p[i * 2], u = p[i * 2 + 1], y1 = p[i * 2 + 2], v = p[i * 2 + 3];
-        (void)y1;
-        int c = y0 - 16, d = u - 128, e = v - 128;
-        int r = (298 * c + 409 * e + 128) >> 8;
-        int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-        int bl = (298 * c + 516 * d + 128) >> 8;
-        unsigned char rgb[3] = { (unsigned char)(r < 0 ? 0 : r > 255 ? 255 : r),
-                                 (unsigned char)(g < 0 ? 0 : g > 255 ? 255 : g),
-                                 (unsigned char)(bl < 0 ? 0 : bl > 255 ? 255 : bl) };
-        fwrite(rgb, 1, 3, f);
+    for (int y = 0; y < h; y++) {
+        const unsigned char *row = p + (size_t)y * bpl;
+        for (int x = 0; x < w; x += 2) {
+            int y0 = row[x * 2], u = row[x * 2 + 1];
+            int y1 = row[x * 2 + 2], v = row[x * 2 + 3];
+            for (int k = 0; k < 2; k++) {
+                int yy = k ? y1 : y0;
+                int c = yy - 16, d = u - 128, e = v - 128;
+                int r = (298 * c + 409 * e + 128) >> 8;
+                int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                int bl = (298 * c + 516 * d + 128) >> 8;
+                unsigned char rgb[3] = { (unsigned char)(r < 0 ? 0 : r > 255 ? 255 : r),
+                                         (unsigned char)(g < 0 ? 0 : g > 255 ? 255 : g),
+                                         (unsigned char)(bl < 0 ? 0 : bl > 255 ? 255 : bl) };
+                fwrite(rgb, 1, 3, f);
+            }
+        }
     }
     fclose(f);
     for (unsigned i = 0; i < req.count && i < 4; i++)
@@ -1434,7 +1482,8 @@ static void call_log_append(const char *number, const char *dir, const char *res
     if (fd < 0) return;
     char line[256];
     int l = snprintf(line, sizeof(line), "%lld|%s|%s|%s\n", (long long)time(NULL), number, dir, result);
-    ssize_t ignored = write(fd, line, (size_t)l);
+    size_t wlen = (l < 0) ? 0 : ((size_t)l < sizeof(line) ? (size_t)l : sizeof(line) - 1);
+    ssize_t ignored = write(fd, line, wlen);
     (void)ignored;
     close(fd);
 }
@@ -1489,7 +1538,8 @@ static int act_sms_send(const char *arg, char *msg, size_t n)
     if (fd < 0) { snprintf(msg, n, "无法写入短信存储"); return 0; }
     char line[512];
     int l = snprintf(line, sizeof(line), "%lld|out|%s\n", (long long)time(NULL), text);
-    ssize_t ignored = write(fd, line, (size_t)l);
+    size_t wlen = (l < 0) ? 0 : ((size_t)l < sizeof(line) ? (size_t)l : sizeof(line) - 1);
+    ssize_t ignored = write(fd, line, wlen);
     (void)ignored;
     close(fd);
 
