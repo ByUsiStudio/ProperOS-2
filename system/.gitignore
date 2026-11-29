@@ -1,6 +1,7 @@
 # 构建产物
 dist/
 build/out/
+src/tests/build/
 *.iso
 *.sha256
 *.img

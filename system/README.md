@@ -220,11 +220,26 @@ sudo bash build/arch/arm64/all.sh
 分步：
 
 ```bash
-sudo bash build/arch/arm64/10-kernel.sh   # 交叉编译内核（约 20 分钟）
-sudo bash build/arch/arm64/20-rootfs.sh   # debootstrap + 组件安装
+sudo bash build/arch/arm64/10-kernel.sh       # 交叉编译内核（约 20 分钟）
+sudo bash build/arch/arm64/20-rootfs.sh       # debootstrap + 组件安装
 sudo bash build/arch/arm64/30-initramfs.sh
-sudo bash build/arch/arm64/40-image.sh    # 组装 GPT 镜像
+sudo bash build/arch/arm64/40-image.sh        # 组装 GPT 镜像
+sudo bash build/arch/arm64/50-iso.sh          # 生成安装 ISO
 ```
+
+`build/` 下的 `10-kernel.sh`…`90-test.sh` 是早期 amd64 流程，arm64 请使用
+`build/arch/arm64/`。
+
+### 在 WSL2 里构建
+
+- 构建需要 root（debootstrap/chroot/loop 挂载）：`wsl -d Ubuntu -u root` 进入，
+  或在命令前加 `sudo`。
+- 仓库放在 `/mnt/e/...` 时，drvfs 不保留完整权限位且 IO 很慢。建议先
+  `cp -a /mnt/e/ByUsi/Projects/ProperOS_2.5 ~/po25`，在 `~/po25` 里构建；
+  并设置 `WORK=$HOME/po25-build`（非 root 时脚本会自动选这个默认值）。
+- 需要 `qemu-user-binfmt`（Ubuntu 26.04 起 `qemu-user-static` 已改为该包名），
+  否则 aarch64 chroot 里的 apt 无法执行。
+- 单元测试不依赖 root：`bash src/tests/run-tests.sh`（gcc + ASan/UBSan）。
 
 ## 9. 已知限制
 

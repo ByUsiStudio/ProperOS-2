@@ -72,13 +72,19 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
      bash system/build/arch/arm64/10-kernel.sh
      ```
 
-3. 根文件系统 / 镜像 / ISO
+3. 根文件系统 / 镜像 / ISO（需 root）
      ```bash
-     bash system/build/arch/arm64/20-rootfs.sh
-     bash system/build/arch/arm64/30-initramfs.sh
-     bash system/build/arch/arm64/40-image.sh
-     bash system/build/arch/arm64/50-iso.sh
+     sudo bash system/build/arch/arm64/all.sh      # 或分步执行：
+     sudo bash system/build/arch/arm64/20-rootfs.sh
+     sudo bash system/build/arch/arm64/30-initramfs.sh
+     sudo bash system/build/arch/arm64/40-image.sh
+     sudo bash system/build/arch/arm64/50-iso.sh
      ```
+
+   在 WSL2 里构建时建议把仓库复制到 ext4（`~/po25`）而不是 `/mnt/c|e`，
+   构建需要 root，测试不需要：`bash system/src/tests/run-tests.sh`。
+
+   本轮修复与测试记录见 `system/docs/12-缺陷修复与回归测试.md`。
 
 4. 官网
      ```bash
