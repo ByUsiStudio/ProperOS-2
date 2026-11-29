@@ -92,7 +92,10 @@ void input_close(input_t *in)
 
 static void push(in_event_t *out, int *n, int max, in_kind_t k, idev_t *d, int64_t now)
 {
-    if (*n >= max) return;
+    /* 给「手势语义 + IN_UP」预留两个槽：输出数组满时旧实现直接丢事件，
+     * 最容易被丢掉的是抬手，上层状态机（按压/拖动）就会永久卡住。 */
+    int reserve = (k == IN_UP) ? 0 : 2;
+    if (*n >= max - reserve) return;
     in_event_t *e = &out[(*n)++];
     memset(e, 0, sizeof(*e));
     e->kind = k;
@@ -141,6 +144,17 @@ static void end_press(input_t *in, idev_t *d, in_event_t *out, int *n, int max, 
     } else if (!d->long_fired) {
         push(out, n, max, IN_TAP, d, now);
     }
+    push(out, n, max, IN_UP, d, now);
+}
+
+/* 取消按压（Wayland touch cancel / 指针离开）：只发 IN_UP，
+ * 不产生 TAP/SWIPE，避免合成器打断手势时误触发一次点击。 */
+void in_cancel(input_t *in, idev_t *d, in_event_t *out, int *n, int max, int64_t now)
+{
+    (void)in;
+    if (!d->down) return;
+    d->down = 0;
+    d->moved = 1;
     push(out, n, max, IN_UP, d, now);
 }
 
@@ -227,7 +241,12 @@ int input_poll(input_t *in, in_event_t *out, int max, int timeout_ms)
                             d->sx[s] = d->x; d->sy[s] = d->y;
                             d->nfingers++;
                         }
-                        if (d->nfingers == 1) begin_press(in, d, now);
+                        if (d->nfingers == 1) {
+                            begin_press(in, d, now);
+                            /* 只发 MT 事件、不发 BTN_TOUCH 的面板也必须产生
+                             * IN_DOWN，否则上层拿不到按压起点与按下态。 */
+                            push(out, &n, max, IN_DOWN, d, now);
+                        }
                     } else if (d->sdown[s]) {
                         d->sdown[s] = 0;
                         if (d->nfingers > 0) d->nfingers--;

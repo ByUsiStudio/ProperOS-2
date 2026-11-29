@@ -92,6 +92,8 @@ void in_move(input_t *in, idev_t *d, int x, int y,
              in_event_t *out, int *n, int max, int64_t now);
 void in_release(input_t *in, idev_t *d, int x, int y,
                 in_event_t *out, int *n, int max, int64_t now);
+/* 取消当前按压：只发 IN_UP，不产生 TAP/SWIPE */
+void in_cancel(input_t *in, idev_t *d, in_event_t *out, int *n, int max, int64_t now);
 int64_t in_now_ms(void);
 
 #endif /* PROPEROS_INPUT_H */
