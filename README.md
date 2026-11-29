@@ -102,7 +102,7 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
 - **云端后端**：`system/server/`（Python 标准库，0.0.0.0:9790）提供账户、
   ProLoader 解锁密钥、应用商店与 `/ht_admin` 管理后台；首次启动打印临时
   管理密钥并强制改密，其他路径 302 到 [**https://www.properos.cn**](https://www.properos.cn)。
-- **官网账户**：[**system/site/account.html**](/system/site/account.html) 对接 [https://yunserverapi.properos.cn](https://yunserverapi.properos.cn)；
+- **官网账户**：[**system/site/account.html**](/system/site/account.html) 对接 [**https://yunserverapi.properos.cn**](https://yunserverapi.properos.cn)；
   后端可通过 `CDIFIT_MODE=proxy` 对接 [**https://www.cdifit.cn**](https://www.cdifit.cn)
   的登录/用户信息/OAuth API（[**https://docs.cdifit.com**](https://docs.cdifit.com) 仅为文档站）。
 - **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
