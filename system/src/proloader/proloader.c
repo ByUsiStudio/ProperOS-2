@@ -459,6 +459,12 @@ static int boot_main(void)
     setenv("PROPEROS_SYSDEV", sysdev, 1);
     setenv("PROPEROS_RO", "1", 1);
 
+    /* 允许用 properos.data= 显式指定数据分区（真机多盘 / 集成测试用）；
+     * 未指定时 StBoot 仍按 PARTNAME 自己找。 */
+    char datadev[256];
+    if (cmdline_get("properos.data", datadev, sizeof(datadev)) && datadev[0])
+        setenv("PROPEROS_DATA", datadev, 1);
+
     char *argv[] = { stboot, "--root", SYSROOT, "--slot", (char *)active, NULL };
     info("handing over to StBoot (slot %s)", active);
     execv(stboot, argv);

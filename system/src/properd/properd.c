@@ -259,15 +259,22 @@ static void handle_command(int fd)
     char *cmd = trim(line);
 
     if (!strcmp(cmd, "list")) {
-        char out[3072] = {0};
-        size_t off = 0;
+        /* 直接逐行写：64 个服务约 5 KB，超过 reply() 的 4 KB 栈缓冲；
+         * 旧代码还在 3 KB 数组上按 snprintf 理想长度累加，会越界。 */
         for (int i = 0; i < g_nsvc; i++) {
             service_t *s = &g_svc[i];
-            off += (size_t)snprintf(out + off, sizeof(out) - off,
-                                    "%s\t%s\t%d\t%d\n", s->name,
-                                    s->running ? "running" : "stopped", s->pid, s->restarts);
+            char line[192];
+            int n = snprintf(line, sizeof(line), "%s\t%s\t%d\t%d\n", s->name,
+                             s->running ? "running" : "stopped", s->pid, s->restarts);
+            if (n > 0) {
+                size_t w = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+                ssize_t ignored = write(fd, line, w);
+                (void)ignored;
+            }
         }
-        reply(fd, "%s", out);
+        const char *end = "\n.\n";
+        ssize_t ignored = write(fd, end, 3);
+        (void)ignored;
         return;
     }
 
