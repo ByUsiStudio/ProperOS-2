@@ -73,6 +73,7 @@ int zip_open_mem(zip_t *z, uint8_t *data, size_t len)
     z->len = len;
     z->ents = ents;
     z->n = got;
+    z->owns_data = 0;   /* 内存版不接管调用方的缓冲区 */
     return 0;
 }
 
@@ -96,16 +97,18 @@ int zip_open_file(zip_t *z, const char *path)
     close(fd);
     if (total != st.st_size) { free(buf); return -1; }
     if (zip_open_mem(z, buf, (size_t)total) != 0) { free(buf); return -1; }
+    z->owns_data = 1;
     return 0;
 }
 
 void zip_close(zip_t *z)
 {
     free(z->ents);
-    free(z->data);
+    if (z->owns_data) free(z->data);
     z->ents = NULL;
     z->data = NULL;
     z->n = 0;
+    z->owns_data = 0;
 }
 
 const zip_ent_t *zip_find(const zip_t *z, const char *name)

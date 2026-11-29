@@ -113,6 +113,32 @@ void sha256_hex(const uint8_t d[32], char out[65])
     out[64] = '\0';
 }
 
+int parse_sha256_line(const char *line, char *hex, size_t hexlen,
+                      char *path, size_t pathlen)
+{
+    if (!line || !hex || !path || hexlen < 65 || pathlen == 0) return -1;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\\') return -1;            /* coreutils 转义文件名 */
+    for (int i = 0; i < 64; i++) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return -1;
+        hex[i] = c;
+    }
+    hex[64] = '\0';
+    p += 64;
+    if (*p != ' ' && *p != '\t') return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return -1;
+    size_t n = strlen(p);
+    while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
+    if (n == 0 || n >= pathlen) return -1;
+    memcpy(path, p, n);
+    path[n] = '\0';
+    return 0;
+}
+
 int sha256_file(const char *path, char hex[65])
 {
     FILE *f = fopen(path, "rb");

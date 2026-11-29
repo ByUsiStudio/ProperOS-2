@@ -22,6 +22,7 @@ typedef struct {
     size_t len;
     zip_ent_t *ents;
     int n;
+    int owns_data;   /* data 由 zip_open_file 分配，zip_close 才负责释放 */
 } zip_t;
 
 int  zip_open_mem(zip_t *z, uint8_t *data, size_t len);

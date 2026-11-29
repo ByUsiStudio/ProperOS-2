@@ -55,6 +55,7 @@ int   write_file(const char *path, const char *data, size_t len);
 int   write_file_atomic(const char *path, const char *data, size_t len);
 int   file_exists(const char *path);
 int   dir_exists(const char *path);
+int   path_exists(const char *path);   /* 任意类型，含块设备节点 */
 int   mkdir_p(const char *path, mode_t mode);
 char *trim(char *s);
 int   copy_file(const char *src, const char *dst, mode_t mode);
@@ -91,8 +92,6 @@ int is_mountpoint(const char *path);
 int wait_for_path(const char *path, int timeout_ms);
 
 /* ---------- 杂项 ---------- */
-int   parse_sha256_line(const char *line, char *hex, size_t hexlen,
-                        char *path, size_t pathlen);
 const char *human_size(uint64_t bytes, char *buf, size_t buflen);
 int   parse_bool(const char *s, int def);
 void  sleep_ms(int ms);

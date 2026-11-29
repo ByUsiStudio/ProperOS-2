@@ -189,6 +189,13 @@ int dir_exists(const char *path)
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/* 任意类型的存在性判断（含块设备节点）。
+ * 注意不能用 file_exists 判断 /dev/vda1：它只认普通文件。 */
+int path_exists(const char *path)
+{
+    return access(path, F_OK) == 0;
+}
+
 int mkdir_p(const char *path, mode_t mode)
 {
     char tmp[PATH_MAX_LEN];
@@ -423,36 +430,6 @@ void sleep_ms(int ms)
 {
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
-}
-
-/* 解析 sha256sum 输出行："<64 位十六进制><空白><文件名>"。
- * 文件名允许包含空格，因此不能简单用 "%64s %s" 切分；coreutils 对含
- * 反斜杠/换行的文件名会加转义前缀，这类行直接判为不支持（校验会失败，
- * 不会误判为通过）。成功返回 0。 */
-int parse_sha256_line(const char *line, char *hex, size_t hexlen,
-                      char *path, size_t pathlen)
-{
-    if (!line || !hex || !path || hexlen < 65 || pathlen == 0) return -1;
-    const char *p = line;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\\') return -1;            /* coreutils 转义文件名 */
-    for (int i = 0; i < 64; i++) {
-        char c = p[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-            return -1;
-        hex[i] = c;
-    }
-    hex[64] = '\0';
-    p += 64;
-    if (*p != ' ' && *p != '\t') return -1;
-    while (*p == ' ' || *p == '\t') p++;
-    if (!*p) return -1;
-    size_t n = strlen(p);
-    while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
-    if (n == 0 || n >= pathlen) return -1;
-    memcpy(path, p, n);
-    path[n] = '\0';
-    return 0;
 }
 
 const char *human_size(uint64_t bytes, char *buf, size_t buflen)
