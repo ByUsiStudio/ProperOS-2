@@ -35,6 +35,15 @@ install -D -m 0644 "$PROJECT/installer/proloader.conf" "$ROOTFS/usr/local/share/
 install -D -m 0644 "$PROJECT/installer/properos-live-installer.service" \
     "$ROOTFS/etc/systemd/system/properos-live-installer.service"
 
+log "sudo 门禁"
+if [ -x "$ROOTFS/usr/bin/sudo" ] && [ -x "$ROOTFS/usr/lib/properos/sudo-gate" ]; then
+    if [ ! -e "$ROOTFS/usr/bin/sudo.real" ]; then
+        chroot "$ROOTFS" dpkg-divert --divert /usr/bin/sudo.real --rename /usr/bin/sudo \
+            >/dev/null 2>&1 || mv "$ROOTFS/usr/bin/sudo" "$ROOTFS/usr/bin/sudo.real"
+    fi
+    install -m 4755 "$ROOTFS/usr/lib/properos/sudo-gate" "$ROOTFS/usr/bin/sudo"
+fi
+
 log "部署容器运行时"
 install -D -m 0755 "$PROJECT/container/properos-container-setup" "$ROOTFS/usr/local/sbin/properos-container-setup"
 install -D -m 0755 "$PROJECT/container/properos-container" "$ROOTFS/usr/local/bin/properos-container"

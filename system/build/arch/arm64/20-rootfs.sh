@@ -70,6 +70,26 @@ rm -f "$ROOT"/usr/share/applications/properos-*.desktop
 make -C "$REPO/src" ARCH=arm64 -s -j"$JOBS"
 make -C "$REPO/src" ARCH=arm64 install DESTDIR="$ROOT"
 
+# sudo 门禁：真实 sudo 改名，/usr/bin/sudo 换成 setuid 包装器，
+# 只有引导链写入 /run/properos/unlocked 后才放行。
+if [ -x "$ROOT/usr/bin/sudo" ] && [ -x "$ROOT/usr/lib/properos/sudo-gate" ]; then
+    if [ ! -e "$ROOT/usr/bin/sudo.real" ]; then
+        chroot "$ROOT" dpkg-divert --divert /usr/bin/sudo.real --rename /usr/bin/sudo \
+            >/dev/null 2>&1 || mv "$ROOT/usr/bin/sudo" "$ROOT/usr/bin/sudo.real"
+    fi
+    install -m 4755 "$ROOT/usr/lib/properos/sudo-gate" "$ROOT/usr/bin/sudo"
+fi
+
+log "安装应用商店公钥"
+mkdir -p "$ROOT/etc/properos/keys"
+if [ -n "${STORE_PUB:-}" ] && [ -f "$STORE_PUB" ]; then
+    install -Dm644 "$STORE_PUB" "$ROOT/etc/properos/keys/store.pub"
+elif [ -f "$WORK/keys/store.pub" ]; then
+    install -Dm644 "$WORK/keys/store.pub" "$ROOT/etc/properos/keys/store.pub"
+else
+    warn "未提供 STORE_PUB 或 $WORK/keys/store.pub：系统将拒绝安装任何未签名软件"
+fi
+
 log "复制系统骨架"
 cp -a "$REPO/overlay/." "$ROOT/"
 chmod 0755 "$ROOT/usr/lib/properos/firstboot" "$ROOT/usr/lib/properos/proloader" \
