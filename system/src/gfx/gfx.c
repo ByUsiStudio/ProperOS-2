@@ -143,6 +143,14 @@ static int g_tty_fd = -1;
 
 int gfx_console_grab(int vt)
 {
+    /* 已经接管过就直接复用：旧代码每次调用都新开一个 /dev/ttyN 并覆盖
+     * g_tty_fd，桌面每次从应用返回都会泄漏一个 fd。 */
+    if (g_tty_fd >= 0) {
+        if (ioctl(g_tty_fd, KDSETMODE, KD_GRAPHICS) == 0) return 0;
+        close(g_tty_fd);
+        g_tty_fd = -1;
+    }
+
     int fd = -1;
 
     if (vt > 0) {
@@ -955,17 +963,20 @@ int gfx_text_wrap_px(gfx_t *g, int x, int y, int maxw, const char *s, uint32_t c
         const char *last_break = NULL;
         int w = 0;
         const char *q = p;
+        int broke = 0;
         while (*q) {
             const char *before = q;
             uint32_t cp = utf8_next(&q);
             if (cp == '\n') { last_break = q; break; }
             const struct font_glyph *gl = glyph_for(cp);
             int adv = px_span(gl ? gl->adv : FONT_HEIGHT / 2, px);
-            if (w + adv > maxw && q > line_start) { p = last_break ? last_break : before; break; }
+            /* w > 0：首个字符即使超宽也要放出去，否则 p 不前进会白画空行 */
+            if (w + adv > maxw && w > 0) { p = last_break ? last_break : before; broke = 1; break; }
             w += adv;
             if (cp == ' ' || cp == '-' || cp == '/') last_break = q;
         }
-        if (!*q) p = q;
+        /* 只有「自然走到字符串末尾」才整段收下；因超宽 break 时不能覆盖 p */
+        if (!broke && !*q) p = q;
         int len = (int)(p - line_start);
         char tmp[512];
         if (len > (int)sizeof(tmp) - 1) len = (int)sizeof(tmp) - 1;
@@ -1025,17 +1036,18 @@ int gfx_text_wrap(gfx_t *g, int x, int y, int maxw, const char *s, uint32_t c,
         const char *last_break = NULL;
         int w = 0;
         const char *q = p;
+        int broke = 0;
         while (*q) {
             const char *before = q;
             uint32_t cp = utf8_next(&q);
             if (cp == '\n') { last_break = q; break; }
             const struct font_glyph *gl = glyph_for(cp);
             int adv = (gl ? gl->adv : FONT_HEIGHT / 2) * scale;
-            if (w + adv > maxw && q > line_start) { p = last_break ? last_break : before; break; }
+            if (w + adv > maxw && w > 0) { p = last_break ? last_break : before; broke = 1; break; }
             w += adv;
             if (cp == ' ' || cp == '-' || cp == '/') last_break = q;
         }
-        if (!*q) p = q;
+        if (!broke && !*q) p = q;
         /* 画一行 */
         int len = (int)(p - line_start);
         char tmp[512];
