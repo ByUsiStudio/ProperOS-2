@@ -1,7 +1,7 @@
 /* ProperOS 25.0.0 Mobile · properd
  *
  * 角色：移动端会话与服务管理器（Android init/zygote 的对应层）。
- *   - 扫描 /etc/properos/services/*.service，拉起并守护系统服务
+ *   - 扫描 /etc/properos/services 下的 .service 文件，拉起并守护系统服务
  *   - 崩溃自动重启，带退避与重启上限
  *   - 通过 /run/properd.sock 提供 list/status/start/stop/restart/launch
  *   - 输出 /run/properos/services.json 供界面层读取

@@ -51,9 +51,10 @@ static int resolve_data(char *out, size_t outlen)
         closedir(d);
     }
 
-    const char *cand[] = { "/dev/vda3", "/dev/sda3", "/dev/mmcblk0p3", "/dev/nvme0n1p3" };
+    const char *cand[] = { "/dev/vda3", "/dev/sda3", "/dev/mmcblk0p3", "/dev/nvme0n1p3",
+                           "/dev/vdb3", "/dev/sdb3", "/dev/mmcblk1p3", "/dev/nvme1n1p3" };
     for (size_t i = 0; i < ARRAY_LEN(cand); i++)
-        if (file_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
+        if (path_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
     return -1;
 }
 
@@ -69,26 +70,34 @@ static int mount_data(const char *dev, const char *target)
     return -1;
 }
 
-/* 把系统种子复制到数据分区（仅首次或缺失时） */
-static void seed_dir(const char *name)
+/* 把系统种子复制到数据分区（仅首次或缺失时）。
+ * 先解到临时目录，成功后再 rename 就位：这样中途失败不会留下一个
+ * 「目录已存在」的半成品，让下次启动误以为播种完成。
+ * 返回 1 表示 dst 可用，0 表示失败。 */
+static int seed_dir(const char *name)
 {
-    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN], tmp[PATH_MAX_LEN];
     snprintf(src, sizeof(src), "%s/%s", g_root, name);
     snprintf(dst, sizeof(dst), "%s/%s/%s", g_root, DATA_MNT, name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", dst, (int)getpid());
 
-    if (!dir_exists(src)) return;
+    if (!dir_exists(src)) return 1;         /* 系统本来没有这个目录 */
     if (dir_exists(dst)) {
         dbg("/data/%s exists, skipping seed", name);
-        return;
+        return 1;
     }
 
     info("first boot: seeding /data/%s", name);
-    if (mkdir_p(dst, 0755) < 0) { err("failed to create %s: %s", dst, strerror(errno)); return; }
+    run_shell(xasprintf("rm -rf '%s'", tmp));
+    if (mkdir_p(tmp, 0755) < 0) {
+        err("failed to create %s: %s", tmp, strerror(errno));
+        return 0;
+    }
 
     /* 用系统 tar 保留权限与符号链接；initramfs 内为 busybox tar */
     char *argv[] = { "tar", "-C", src, "-cf", "-", ".", NULL };
     int pipefd[2];
-    if (pipe(pipefd) < 0) return;
+    if (pipe(pipefd) < 0) { run_shell(xasprintf("rm -rf '%s'", tmp)); return 0; }
     pid_t pid = fork();
     if (pid == 0) {
         close(pipefd[0]);
@@ -101,18 +110,30 @@ static void seed_dir(const char *name)
 
     pid_t pid2 = fork();
     if (pid2 == 0) {
-        close(pipefd[1]);
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
-        char *targv[] = { "tar", "-C", dst, "-xpf", "-", NULL };
+        char *targv[] = { "tar", "-C", tmp, "-xpf", "-", NULL };
         execvp("tar", targv);
         _exit(127);
     }
     close(pipefd[0]);
     int st1 = 0, st2 = 0;
-    waitpid(pid, &st1, 0);
-    waitpid(pid2, &st2, 0);
-    if (st1 || st2) warn("/data/%s seed incomplete", name);
+    if (pid > 0) waitpid(pid, &st1, 0);
+    if (pid2 > 0) waitpid(pid2, &st2, 0);
+
+    int ok = (pid > 0 && pid2 > 0 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0 &&
+              WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+    if (!ok) {
+        warn("/data/%s seed failed, keeping read-only system copy", name);
+        run_shell(xasprintf("rm -rf '%s'", tmp));
+        return 0;
+    }
+    if (rename(tmp, dst) < 0) {
+        err("failed to activate %s: %s", dst, strerror(errno));
+        run_shell(xasprintf("rm -rf '%s'", tmp));
+        return 0;
+    }
+    return 1;
 }
 
 static int bind_over(const char *name)
@@ -201,23 +222,38 @@ int main(int argc, char **argv)
     char datamnt[PATH_MAX_LEN];
     snprintf(datamnt, sizeof(datamnt), "%s/%s", g_root, DATA_MNT);
 
-    int have_data = 0;
+    int have_data = 0, have_datamnt = 0;
     if (resolve_data(datadev, sizeof(datadev)) == 0) {
-        if (mkdir_p(datamnt, 0755) == 0 && mount_data(datadev, datamnt) == 0) {
-            have_data = 1;
+        if (mkdir_p(datamnt, 0755) == 0 || dir_exists(datamnt)) {
+            have_datamnt = 1;
+            if (mount_data(datadev, datamnt) == 0)
+                have_data = 1;
+            else
+                warn("data partition mount failed: %s", strerror(errno));
         } else {
-            warn("data partition mount failed, falling back to tmpfs layer");
+            err("cannot create data mount point %s: %s", datamnt, strerror(errno));
         }
     } else {
         warn("no data partition found");
     }
 
+    /* 数据分区不可用也不能让系统「看起来启动成功、实际每次都被回滚」：
+     * 用 tmpfs 顶上 /data，首启服务与 mark-good 仍能执行，只是掉电丢失。 */
+    if (!have_data && have_datamnt) {
+        if (mount("tmpfs", datamnt, "tmpfs", MS_NOSUID | MS_NODEV,
+                  "mode=0755,size=512m") == 0) {
+            warn("using ephemeral /data (changes will be lost on reboot)");
+            have_data = 1;
+        }
+    }
+
     if (have_data) {
-        /* 首次启动种子 */
-        seed_dir("etc");
-        seed_dir("var");
-        seed_dir("home");
-        seed_dir("root");
+        /* 首次启动种子；只有播种成功才 bind 覆盖，失败时保留只读系统副本。
+         * 旧实现不管 tar 失败都 bind，半成品 /data/etc 会永久生效。 */
+        int ok_etc  = seed_dir("etc");
+        int ok_var  = seed_dir("var");
+        int ok_home = seed_dir("home");
+        int ok_root = seed_dir("root");
         /* 设备标识 */
         char mid[PATH_MAX_LEN];
         snprintf(mid, sizeof(mid), "%s/%s/etc/machine-id", g_root, DATA_MNT);
@@ -232,10 +268,10 @@ int main(int argc, char **argv)
             }
             if (id[0]) write_file(mid, id, 32);
         }
-        bind_over("etc");
-        bind_over("var");
-        bind_over("home");
-        bind_over("root");
+        if (ok_etc)  bind_over("etc");
+        if (ok_var)  bind_over("var");
+        if (ok_home) bind_over("home");
+        if (ok_root) bind_over("root");
     } else {
         /* 无数据分区：把原始 /etc /var 先绑定到临时点，再用 tmpfs 覆盖并回填，
          * 保证系统仍能启动且配置完整（仅在内存中，掉电丢失） */

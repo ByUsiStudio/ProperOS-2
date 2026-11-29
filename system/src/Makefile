@@ -107,7 +107,11 @@ install: all apps
 	install -Dm755 ppkg/dpkg-shim.sh         $(DESTDIR)/usr/lib/properos/dpkg-shim
 	install -d $(DESTDIR)/var/cache/properos/ppkg $(DESTDIR)/var/log/properos
 
-clean:
-	rm -rf build
+# 解析器/哈希回归测试（需要宿主机 gcc；ASan 默认开启，SAN=0 关闭）
+test:
+	bash tests/run-tests.sh
 
-.PHONY: all install clean apps
+clean:
+	rm -rf build tests/build
+
+.PHONY: all install clean apps test

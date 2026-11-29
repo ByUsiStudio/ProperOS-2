@@ -129,12 +129,25 @@ static int dev_by_partuuid(const char *uuid, char *out, size_t outlen)
     return found;
 }
 
+/* 等待任意真实磁盘出现。旧实现只认 sda/vda/mmcblk0/nvme0n1，
+ * 真机上 eMMC 变成 mmcblk1、第二块盘 sdb/vdb 时会误报「没有块设备」。 */
 static int wait_block_devices(void)
 {
     for (int i = 0; i < 100; i++) {
-        if (dir_exists("/sys/class/block/sda") || dir_exists("/sys/class/block/vda") ||
-            dir_exists("/sys/class/block/mmcblk0") || dir_exists("/sys/class/block/nvme0n1"))
-            return 0;
+        DIR *d = opendir("/sys/class/block");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                const char *n = de->d_name;
+                if (n[0] == '.') continue;
+                if (!strncmp(n, "loop", 4) || !strncmp(n, "ram", 3) ||
+                    !strncmp(n, "zram", 4) || !strncmp(n, "nbd", 3))
+                    continue;
+                closedir(d);
+                return 0;
+            }
+            closedir(d);
+        }
         sleep_ms(100);
     }
     return -1;
@@ -273,9 +286,10 @@ static int resolve_esp(char *out, size_t outlen)
     if (dev_by_partuuid(kv_get(&g_cfg, "esp_partuuid", ""), out, outlen) == 0) return 0;
 
     /* 兜底：镜像/虚拟机常见布局 */
-    const char *cand[] = { "/dev/vda1", "/dev/sda1", "/dev/mmcblk0p1", "/dev/nvme0n1p1" };
+    const char *cand[] = { "/dev/vda1", "/dev/sda1", "/dev/mmcblk0p1", "/dev/nvme0n1p1",
+                           "/dev/vdb1", "/dev/sdb1", "/dev/mmcblk1p1", "/dev/nvme1n1p1" };
     for (size_t i = 0; i < ARRAY_LEN(cand); i++)
-        if (file_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
+        if (path_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
     return -1;
 }
 
@@ -289,9 +303,10 @@ static int resolve_system(char *out, size_t outlen)
     if (dev_by_partname("properos-system", out, outlen) == 0) return 0;
     if (dev_by_partuuid(kv_get(&g_cfg, "system_partuuid", ""), out, outlen) == 0) return 0;
 
-    const char *cand[] = { "/dev/vda2", "/dev/sda2", "/dev/mmcblk0p2", "/dev/nvme0n1p2" };
+    const char *cand[] = { "/dev/vda2", "/dev/sda2", "/dev/mmcblk0p2", "/dev/nvme0n1p2",
+                           "/dev/vdb2", "/dev/sdb2", "/dev/mmcblk1p2", "/dev/nvme1n1p2" };
     for (size_t i = 0; i < ARRAY_LEN(cand); i++)
-        if (file_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
+        if (path_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
     return -1;
 }
 
@@ -384,8 +399,8 @@ static int boot_main(void)
     int tries = kv_get_int(&g_state, tries_key, 0);
 
     int use = 0;
-    if (tries > max_tries) {
-        warn("slot %s failed %d times, rolling back", active, tries);
+    if (tries >= max_tries) {
+        warn("slot %s failed %d times (max %d), rolling back", active, tries, max_tries);
     } else if (slot_usable(active, reason, sizeof(reason))) {
         use = 1;
     } else {
@@ -394,14 +409,21 @@ static int boot_main(void)
 
     if (!use) {
         const char *alt = slot_other(active);
-        char alt_reason[256] = "";
-        if (slot_usable(alt, alt_reason, sizeof(alt_reason))) {
+        char alt_key[8], alt_reason[256] = "";
+        snprintf(alt_key, sizeof(alt_key), "%s_tries", alt);
+        int alt_tries = kv_get_int(&g_state, alt_key, 0);
+        /* 备槽同样受 max_tries 约束：两个槽都起不来时必须停在救援模式，
+         * 否则会在 a/b 之间无限互踢。 */
+        if (alt_tries < max_tries && slot_usable(alt, alt_reason, sizeof(alt_reason))) {
             info("rolled back to slot %s", alt);
-            snprintf(active, sizeof(requested), "%s", alt);
+            snprintf(active, sizeof(active), "%s", alt);
             kv_set(&g_state, "active", active);
-            snprintf(tries_key, sizeof(tries_key), "%s_tries", active);
+            snprintf(tries_key, sizeof(tries_key), "%s", alt_key);
         } else {
-            emergency("both slots are unusable");
+            if (alt_tries >= max_tries)
+                emergency("both slots exceeded max tries");
+            else
+                emergency(alt_reason[0] ? alt_reason : "both slots are unusable");
         }
     }
 
