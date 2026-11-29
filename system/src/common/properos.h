@@ -91,6 +91,8 @@ int is_mountpoint(const char *path);
 int wait_for_path(const char *path, int timeout_ms);
 
 /* ---------- 杂项 ---------- */
+int   parse_sha256_line(const char *line, char *hex, size_t hexlen,
+                        char *path, size_t pathlen);
 const char *human_size(uint64_t bytes, char *buf, size_t buflen);
 int   parse_bool(const char *s, int def);
 void  sleep_ms(int ms);

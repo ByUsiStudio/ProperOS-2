@@ -145,8 +145,35 @@ int write_file_atomic(const char *path, const char *data, size_t len)
 {
     char tmp[PATH_MAX_LEN];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    if (write_file(tmp, data, len) < 0) return -1;
+
+    /* 自己打开而不是复用 write_file：需要在 rename 之前 fsync，
+     * 否则掉电后可能留下 0 字节的 slotstate / 配置文件。 */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd); unlink(tmp); return -1;
+        }
+        off += (size_t)w;
+    }
+    if (fsync(fd) < 0) { close(fd); unlink(tmp); return -1; }
+    close(fd);
+
     if (rename(tmp, path) < 0) { unlink(tmp); return -1; }
+
+    /* 目录项也要落盘，保证 rename 本身在掉电后可见 */
+    char dir[PATH_MAX_LEN];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        if (slash == dir) slash[1] = '\0';
+        else *slash = '\0';
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+    }
     return 0;
 }
 
@@ -396,6 +423,36 @@ void sleep_ms(int ms)
 {
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
+}
+
+/* 解析 sha256sum 输出行："<64 位十六进制><空白><文件名>"。
+ * 文件名允许包含空格，因此不能简单用 "%64s %s" 切分；coreutils 对含
+ * 反斜杠/换行的文件名会加转义前缀，这类行直接判为不支持（校验会失败，
+ * 不会误判为通过）。成功返回 0。 */
+int parse_sha256_line(const char *line, char *hex, size_t hexlen,
+                      char *path, size_t pathlen)
+{
+    if (!line || !hex || !path || hexlen < 65 || pathlen == 0) return -1;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\\') return -1;            /* coreutils 转义文件名 */
+    for (int i = 0; i < 64; i++) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return -1;
+        hex[i] = c;
+    }
+    hex[64] = '\0';
+    p += 64;
+    if (*p != ' ' && *p != '\t') return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return -1;
+    size_t n = strlen(p);
+    while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
+    if (n == 0 || n >= pathlen) return -1;
+    memcpy(path, p, n);
+    path[n] = '\0';
+    return 0;
 }
 
 const char *human_size(uint64_t bytes, char *buf, size_t buflen)

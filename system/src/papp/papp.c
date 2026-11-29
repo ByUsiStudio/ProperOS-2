@@ -16,8 +16,8 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <pwd.h>
+#include <ctype.h>
 #include <linux/capability.h>
-#include <sys/syscall.h>
 
 #define APP_DIR "/data/apps"
 
@@ -34,9 +34,24 @@ static void usage(void)
     printf("  papp pack <目录> <输出>    打包应用（开发用）\n");
 }
 
+/* 应用 ID 会被拼进 shell 命令与文件路径，必须是白名单字符：
+ * 只允许字母、数字、点、下划线、连字符，且不能以点开头、不能含 ".."。
+ * 这样既挡住路径穿越（../../etc），也挡住单引号注入（rm -rf '...'）。 */
+static int valid_app_id(const char *id)
+{
+    if (!id || !*id) return 0;
+    size_t n = strlen(id);
+    if (n > 96 || id[0] == '.') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    return strstr(id, "..") == NULL;
+}
+
 static int app_path(const char *id, const char *suffix, char *out, size_t outlen)
 {
-    if (strstr(id, "..") || strchr(id, '/')) return -1;
+    if (!valid_app_id(id)) return -1;
     snprintf(out, outlen, APP_DIR "/%s%s", id, suffix ? suffix : "");
     return 0;
 }
@@ -74,34 +89,33 @@ static int do_verify(const char *pkg)
 
 static int do_install(const char *pkg)
 {
+    if (geteuid() != 0) { err("安装应用需要 root"); return 1; }
     if (!file_exists(pkg)) { err("包不存在: %s", pkg); return 1; }
 
     char tmp[] = "/tmp/papp.XXXXXX";
     char *dir = mkdtemp(tmp);
     if (!dir) { err("创建临时目录失败: %s", strerror(errno)); return 1; }
 
+    int rc = 1, have_kv = 0, have_new = 0;
+    kvlist_t kv;
+    char dest[PATH_MAX_LEN] = {0};
+    char newdir[PATH_MAX_LEN] = {0};
+
     char *tar_argv[] = { "tar", "-xzf", (char *)pkg, "-C", dir, NULL };
-    if (run_cmd(tar_argv) != 0) {
-        err("解包失败（不是有效的 .papp）");
-        run_shell(xasprintf("rm -rf %s", dir));
-        return 1;
-    }
+    if (run_cmd(tar_argv) != 0) { err("解包失败（不是有效的 .papp）"); goto out; }
 
     char mpath[PATH_MAX_LEN];
     snprintf(mpath, sizeof(mpath), "%s/manifest.conf", dir);
-    kvlist_t kv;
-    if (kv_load(&kv, mpath) < 0) {
-        err("包内缺少 manifest.conf");
-        run_shell(xasprintf("rm -rf %s", dir));
-        return 1;
-    }
+    if (kv_load(&kv, mpath) < 0) { err("包内缺少 manifest.conf"); goto out; }
+    have_kv = 1;
 
     const char *id = kv_get(&kv, "id", NULL);
     const char *name = kv_get(&kv, "name", id);
     const char *version = kv_get(&kv, "version", "0");
-    if (!id || !*id) { err("manifest 缺少 id"); kv_free(&kv); return 1; }
+    if (!id || !*id) { err("manifest 缺少 id"); goto out; }
+    if (app_path(id, NULL, dest, sizeof(dest)) < 0) { err("非法应用 ID: %s", id); goto out; }
 
-    /* 包内文件校验 */
+    /* 包内文件校验；清单里的路径必须是包内相对路径（拒绝 .. 与绝对路径） */
     char vpath[PATH_MAX_LEN];
     snprintf(vpath, sizeof(vpath), "%s/SHA256SUMS", dir);
     if (file_exists(vpath)) {
@@ -110,9 +124,13 @@ static int do_install(const char *pkg)
             char *save = NULL;
             int bad = 0;
             for (char *l = strtok_r(data, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
-                char expect[65], fn[256];
-                if (sscanf(trim(l), "%64s %255s", expect, fn) != 2) continue;
-                char fp[PATH_MAX_LEN], act[65];
+                char expect[65], fn[PATH_MAX_LEN], act[65], fp[PATH_MAX_LEN + 256];
+                if (parse_sha256_line(l, expect, sizeof(expect), fn, sizeof(fn)) < 0) continue;
+                if (fn[0] == '/' || strstr(fn, "..")) {
+                    err("清单包含非法路径: %s", fn);
+                    bad = 1;
+                    break;
+                }
                 snprintf(fp, sizeof(fp), "%s/%s", dir, fn);
                 if (sha256_file(fp, act) < 0 || strcasecmp(act, expect)) {
                     err("文件校验失败: %s", fn);
@@ -121,34 +139,36 @@ static int do_install(const char *pkg)
                 }
             }
             free(data);
-            if (bad) { kv_free(&kv); return 1; }
+            if (bad) goto out;
             info("包内容校验通过");
         }
     }
 
-    char dest[PATH_MAX_LEN];
-    if (app_path(id, NULL, dest, sizeof(dest)) < 0) { err("非法应用 ID"); kv_free(&kv); return 1; }
-
     /* 版本比较：允许覆盖升级 */
     char oldver[64] = "0";
     kvlist_t old;
-    if (kv_load(&old, dest[0] ? xasprintf("%s/manifest.conf", dest) : "") == 0) {
+    char oldpath[PATH_MAX_LEN];
+    snprintf(oldpath, sizeof(oldpath), "%s/manifest.conf", dest);
+    if (kv_load(&old, oldpath) == 0) {
         snprintf(oldver, sizeof(oldver), "%s", kv_get(&old, "version", "0"));
         kv_free(&old);
     }
 
     info("安装 %s %s → %s（原版本 %s）", name, version, dest, oldver);
-    run_shell(xasprintf("rm -rf '%s.new'", dest));
-    if (mkdir_p(xasprintf("%s.new", dest), 0755) < 0) { err("创建目录失败"); return 1; }
+
+    snprintf(newdir, sizeof(newdir), "%s.new", dest);
+    run_shell(xasprintf("rm -rf '%s'", newdir));
+    if (mkdir_p(newdir, 0755) < 0) { err("创建目录失败"); goto out; }
+    have_new = 1;
 
     char srcmanifest[PATH_MAX_LEN], dstmanifest[PATH_MAX_LEN];
     snprintf(srcmanifest, sizeof(srcmanifest), "%s/manifest.conf", dir);
-    snprintf(dstmanifest, sizeof(dstmanifest), "%s.new/manifest.conf", dest);
-    copy_file(srcmanifest, dstmanifest, 0644);
+    snprintf(dstmanifest, sizeof(dstmanifest), "%s/manifest.conf", newdir);
+    if (copy_file(srcmanifest, dstmanifest, 0644) < 0) { err("写入 manifest 失败"); goto out; }
 
     char srcroot[PATH_MAX_LEN], dstroot[PATH_MAX_LEN];
     snprintf(srcroot, sizeof(srcroot), "%s/root", dir);
-    snprintf(dstroot, sizeof(dstroot), "%s.new/root", dest);
+    snprintf(dstroot, sizeof(dstroot), "%s/root", newdir);
     if (dir_exists(srcroot)) {
         mkdir_p(dstroot, 0755);
         run_shell(xasprintf("cp -a '%s/.' '%s/'", srcroot, dstroot));
@@ -157,19 +177,39 @@ static int do_install(const char *pkg)
     char icon[PATH_MAX_LEN], dsticon[PATH_MAX_LEN];
     snprintf(icon, sizeof(icon), "%s/icon.png", dir);
     if (file_exists(icon)) {
-        snprintf(dsticon, sizeof(dsticon), "%s.new/icon.png", dest);
+        snprintf(dsticon, sizeof(dsticon), "%s/icon.png", newdir);
         copy_file(icon, dsticon, 0644);
     }
 
-    run_shell(xasprintf("rm -rf '%s.old'; [ -d '%s' ] && mv '%s' '%s.old'; mv '%s.new' '%s'; rm -rf '%s.old'",
-                        dest, dest, dest, dest, dest, dest, dest));
+    /* 原子切换：旧版本改名备份 → 新版本就位 → 删备份。
+     * 用 rename(2) 而不是 shell mv，避免路径里的特殊字符与半途失败。 */
+    char olddir[PATH_MAX_LEN];
+    snprintf(olddir, sizeof(olddir), "%s.old", dest);
+    run_shell(xasprintf("rm -rf '%s'", olddir));
+    int had_old = dir_exists(dest);
+    if (had_old && rename(dest, olddir) < 0) {
+        err("备份旧版本失败: %s", strerror(errno));
+        goto out;
+    }
+    if (rename(newdir, dest) < 0) {
+        err("切换新版本失败: %s", strerror(errno));
+        if (had_old) rename(olddir, dest);
+        goto out;
+    }
+    have_new = 0;
+    if (had_old) run_shell(xasprintf("rm -rf '%s'", olddir));
     /* 应用私有数据 */
-    run_shell(xasprintf("mkdir -p '%s/data' '%s/home' && chown -R 10000:10000 '%s/data' '%s/home'", dest, dest, dest, dest));
+    run_shell(xasprintf("mkdir -p '%s/data' '%s/home' && chown -R 10000:10000 '%s/data' '%s/home'",
+                        dest, dest, dest, dest));
 
     printf("已安装 %s（%s %s）\n", name, id, version);
-    kv_free(&kv);
+    rc = 0;
+
+out:
+    if (have_kv) kv_free(&kv);
+    if (have_new && newdir[0]) run_shell(xasprintf("rm -rf '%s'", newdir));
     run_shell(xasprintf("rm -rf %s", dir));
-    return 0;
+    return rc;
 }
 
 static int do_remove(const char *id)
@@ -238,11 +278,9 @@ static int sandbox_exec(const char *id, const char *approot, const char *entry, 
     }
     mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 
-    char root[PATH_MAX_LEN], old[PATH_MAX_LEN];
+    char root[PATH_MAX_LEN];
     snprintf(root, sizeof(root), "%s/root", g_base);
-    snprintf(old, sizeof(old), "%s/.old", g_base);
     mkdir_p(root, 0755);
-    mkdir_p(old, 0755);
 
     if (mount(approot, root, NULL, MS_BIND | MS_REC, NULL) < 0) {
         err("挂载应用根失败: %s", strerror(errno));
@@ -286,14 +324,19 @@ static int sandbox_exec(const char *id, const char *approot, const char *entry, 
     mkdir_p(dst, 0700);
     mount(apphome, dst, NULL, MS_BIND, NULL);
 
-    if (pivot_root(root, old) == 0) {
+    /* pivot_root 的 put_old 必须在新根「之下」，旧代码传的是 root 的兄弟目录
+     * g_base/.old，内核只会返回 EINVAL，于是每次都退化到 chroot。
+     * 这里用 pivot_root(".", ".") 的惯用法：切到新根后把旧根叠在 "." 上，
+     * 再 MNT_DETACH 摘掉旧根，不用额外目录。 */
+    if (chdir(root) < 0) { err("切换目录失败: %s", strerror(errno)); return 1; }
+    if (syscall(SYS_pivot_root, ".", ".") == 0) {
+        umount2(".", MNT_DETACH);
         chdir("/");
-        umount2("/.old", MNT_DETACH);
     } else {
-        /* 某些受限环境（容器内）不允许 pivot_root，退化为 chroot；
-         * 随后丢弃全部 capability 并切换到非特权 uid，chroot 无法逃逸 */
-        if (chdir(root) < 0 || chroot(".") < 0) {
-            err("chroot 失败: %s", strerror(errno));
+        /* 某些受限环境（容器内、rootfs 不是挂载点）不允许 pivot_root，
+         * 退化为 chroot；随后丢弃全部 capability 并切换到非特权 uid。 */
+        if (chroot(".") < 0) {
+            err("pivot_root 与 chroot 均失败: %s", strerror(errno));
             return 1;
         }
         chdir("/");

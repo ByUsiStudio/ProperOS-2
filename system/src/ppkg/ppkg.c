@@ -41,6 +41,23 @@ static int is_guarded(const char *name)
     return 0;
 }
 
+/* 包名来自不可信的 PKGINFO，随后会拼进数据库路径与 shell 命令。
+ * 只接受 Debian 风格字符集，拒绝路径穿越与引号注入。 */
+static int valid_pkg_name(const char *name)
+{
+    if (!name || !*name) return 0;
+    size_t n = strlen(name);
+    if (n > 96 || name[0] == '.') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '+' ||
+                 c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    return strstr(name, "..") == NULL;
+}
+
 static void usage(void)
 {
     printf("ProperOS ppkg %s — 系统包管理器\n\n", PROPEROS_VERSION);
@@ -80,8 +97,9 @@ static int verify_payload(const char *dir, int verbose)
     int bad = 0, count = 0;
     char *save = NULL;
     for (char *l = strtok_r(data, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
-        char expect[65], fn[512];
-        if (sscanf(trim(l), "%64s %511s", expect, fn) != 2) continue;
+        char expect[65], fn[PATH_MAX_LEN];
+        if (parse_sha256_line(l, expect, sizeof(expect), fn, sizeof(fn)) < 0) continue;
+        if (fn[0] == '/' || strstr(fn, "..")) { err("清单包含非法路径: %s", fn); bad = 1; if (!verbose) break; continue; }
         char path[PATH_MAX_LEN], act[65];
         snprintf(path, sizeof(path), "%s/payload/%s", dir, fn);
         if (sha256_file(path, act) < 0) {
@@ -234,45 +252,44 @@ static int do_install(const char *pkg)
     char dir[PATH_MAX_LEN];
     if (pkg_extract(pkg, dir, sizeof(dir)) < 0) { err("解包失败"); return 1; }
 
-    kvlist_t info;
+    int rc = 1, have_kv = 0;
+    kvlist_t pkgkv;
     char pi[PATH_MAX_LEN];
     snprintf(pi, sizeof(pi), "%s/PKGINFO", dir);
-    if (kv_load(&info, pi) < 0) { err("缺少 PKGINFO"); return 1; }
+    if (kv_load(&pkgkv, pi) < 0) { err("缺少 PKGINFO"); goto out; }
+    have_kv = 1;
 
-    const char *name = kv_get(&info, "name", NULL);
-    const char *ver = kv_get(&info, "version", "0");
-    if (!name) { err("PKGINFO 缺少 name"); return 1; }
+    const char *name = kv_get(&pkgkv, "name", NULL);
+    const char *ver = kv_get(&pkgkv, "version", "0");
+    if (!valid_pkg_name(name)) {
+        err("PKGINFO 里的包名非法: %s", name ? name : "(空)");
+        goto out;
+    }
 
     /* Debian 转换包：走 dpkg 落地，语义（conffiles/triggers/脚本）完全保留 */
-    if (!strcmp(kv_get(&info, "format", "payload"), "deb")) {
-        int rc = install_deb(&info, dir);
-        kv_free(&info);
-        run_shell(xasprintf("rm -rf %s", dir));
-        return rc;
+    if (!strcmp(kv_get(&pkgkv, "format", "payload"), "deb")) {
+        rc = install_deb(&pkgkv, dir);
+        goto out;
     }
 
     /* 依赖检查（浅层） */
-    const char *deps = kv_get(&info, "depends", "");
+    const char *deps = kv_get(&pkgkv, "depends", "");
     if (*deps) {
         char *copy = xstrdup(deps), *save = NULL;
+        int missing = 0;
         for (char *d = strtok_r(copy, ",", &save); d; d = strtok_r(NULL, ",", &save)) {
             char dn[128];
             snprintf(dn, sizeof(dn), "%s", trim(d));
             char *sp = strchr(dn, ' ');
             if (sp) *sp = '\0';
-            if (!db_exists(dn)) {
-                err("缺少依赖: %s", dn);
-                free(copy);
-                return 1;
-            }
+            if (!valid_pkg_name(dn)) { err("依赖名非法: %s", dn); missing = 1; break; }
+            if (!db_exists(dn)) { err("缺少依赖: %s", dn); missing = 1; break; }
         }
         free(copy);
+        if (missing) goto out;
     }
 
-    if (verify_payload(dir, 0) < 0 || verify_signature(dir) < 0) {
-        run_shell(xasprintf("rm -rf %s", dir));
-        return 1;
-    }
+    if (verify_payload(dir, 0) < 0 || verify_signature(dir) < 0) goto out;
 
     char script[PATH_MAX_LEN];
     snprintf(script, sizeof(script), "%s/scripts/pre-install", dir);
@@ -284,14 +301,16 @@ static int do_install(const char *pkg)
     if (dir_exists(payload)) {
         DIR *d = opendir(payload);
         struct dirent *de;
+        int copy_fail = 0;
         while (d && (de = readdir(d))) {
             if (de->d_name[0] == '.') continue;
             char s[PATH_MAX_LEN], t[PATH_MAX_LEN];
             snprintf(s, sizeof(s), "%s/%s", payload, de->d_name);
             snprintf(t, sizeof(t), "/%s", de->d_name);
-            if (copy_tree(s, t) < 0) err("复制失败: %s", t);
+            if (copy_tree(s, t) < 0) { err("复制失败: %s", t); copy_fail = 1; }
         }
         if (d) closedir(d);
+        if (copy_fail) { err("安装中止：payload 未能完整落地"); goto out; }
     }
 
     db_write(name, dir);
@@ -300,14 +319,18 @@ static int do_install(const char *pkg)
     if (file_exists(script)) { chmod(script, 0755); run_cmd((char *[]){ "/bin/sh", script, NULL }); }
 
     printf("已安装 %s %s\n", name, ver);
-    kv_free(&info);
+    rc = 0;
+
+out:
+    if (have_kv) kv_free(&pkgkv);
     run_shell(xasprintf("rm -rf %s", dir));
-    return 0;
+    return rc;
 }
 
 static int do_remove(const char *name)
 {
     if (geteuid() != 0) { err("卸载系统包需要 root"); return 1; }
+    if (!valid_pkg_name(name)) { err("非法包名: %s", name); return 1; }
     char db[PATH_MAX_LEN];
     snprintf(db, sizeof(db), DB_DIR "/%s", name);
     if (!dir_exists(db)) { err("未安装: %s", name); return 1; }
@@ -335,8 +358,9 @@ static int do_remove(const char *name)
     if (data) {
         char *save = NULL;
         for (char *l = strtok_r(data, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
-            char expect[65], fn[512];
-            if (sscanf(trim(l), "%64s %511s", expect, fn) != 2) continue;
+            char expect[65], fn[PATH_MAX_LEN];
+            if (parse_sha256_line(l, expect, sizeof(expect), fn, sizeof(fn)) < 0) continue;
+            if (fn[0] == '/' || strstr(fn, "..")) continue;
             char p[PATH_MAX_LEN];
             snprintf(p, sizeof(p), "/%s", fn);
             if (unlink(p) == 0) dbg("删除 %s", p);
@@ -376,6 +400,7 @@ static int do_list(void)
 
 static int do_info(const char *name)
 {
+    if (!valid_pkg_name(name)) { err("非法包名: %s", name); return 1; }
     char p[PATH_MAX_LEN];
     snprintf(p, sizeof(p), DB_DIR "/%s/PKGINFO", name);
     kvlist_t kv;

@@ -32,6 +32,7 @@ static int hex4(const char *p)
     int v = 0;
     for (int i = 0; i < 4; i++) {
         char c = p[i];
+        if (!c) return -1;   /* 输入在 "\u" 后提前结束，不能读过结尾 */
         int d;
         if (c >= '0' && c <= '9') d = c - '0';
         else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
@@ -73,6 +74,7 @@ static char *parse_string_raw(jp_t *s)
         unsigned cp;
         if (*s->p == '\\') {
             s->p++;
+            if (!*s->p) { free(buf); s->err = 1; return NULL; }
             char c = *s->p++;
             switch (c) {
             case 'n': cp = '\n'; break;

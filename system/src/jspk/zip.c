@@ -35,9 +35,16 @@ int zip_open_mem(zip_t *z, uint8_t *data, size_t len)
     }
     if (eocd < 0) return -1;
 
+    /* 注释长度必须落在文件内：否则尾部数据里的 0x06054b50 会被误认成 EOCD */
+    uint16_t clen = rd16(data + (size_t)eocd + 20);
+    if ((size_t)eocd + 22 + clen > len) return -1;
+
     int n = (int)rd16(data + eocd + 10);
     uint32_t cdoff = rd32(data + (size_t)eocd + 16);
     if (n <= 0 || cdoff >= len) return -1;
+
+    /* 中央目录不能落在尾部注释区之外 */
+    if ((size_t)cdoff + 46 > len) return -1;
 
     zip_ent_t *ents = calloc((size_t)n, sizeof(zip_ent_t));
     if (!ents) return -1;
@@ -116,7 +123,15 @@ int zip_read(const zip_t *z, const zip_ent_t *e, uint8_t **out, size_t *outlen)
     size_t start = (size_t)e->off + 30 + nlen + elen;
     if (start + e->csize > z->len) return -1;
 
+    /* 解压上限：包文件本身限 16 MiB，但压缩比可能极高（zip bomb）。
+     * 应用包里的 JSON/UI 远小于此值。 */
+    if (e->usize > (64u << 20)) return -1;
+
     if (e->method == 0) {
+        /* stored 条目必须满足 csize == usize；旧代码只检查 csize 落在
+         * 文件内，恶意包可写 csize=0、usize=4GB，memcpy 直接越界读。 */
+        if (e->csize != e->usize) return -1;
+        if (start + (size_t)e->usize > z->len) return -1;
         uint8_t *buf = malloc((size_t)e->usize + 1);
         if (!buf) return -1;
         memcpy(buf, z->data + start, e->usize);

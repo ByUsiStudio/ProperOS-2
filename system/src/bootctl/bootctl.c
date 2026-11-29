@@ -22,6 +22,7 @@ static void usage(void)
 static int ensure_esp(void)
 {
     if (dir_exists(ESP "/proloader")) return 0;
+    mkdir_p(ESP, 0755);
 
     /* udev 已建好链接时优先用 PARTLABEL；没有就静默跳过，
      * 否则 mount 会把 "Can't lookup blockdev" 打到内核日志里，很吓人。 */
@@ -72,11 +73,26 @@ static int cmd_status(void)
     return 0;
 }
 
+/* 槽里至少要有内核与校验清单，否则切过去会直接起不来 */
+static int slot_bootable(const char *slot)
+{
+    char p[PATH_MAX_LEN];
+    snprintf(p, sizeof(p), ESP "/slots/%s/Image", slot);
+    if (!file_exists(p)) return 0;
+    snprintf(p, sizeof(p), ESP "/slots/%s/SHA256SUMS", slot);
+    return file_exists(p);
+}
+
 static int cmd_set(const char *slot)
 {
     if (!slot || (strcmp(slot, "a") && strcmp(slot, "b"))) { err("slot must be a or b"); return 1; }
     kvlist_t st, cfg;
     if (load(&st, &cfg) < 0) return 1;
+    if (!slot_bootable(slot)) {
+        err("slot %s has no kernel yet; run 'properos-bootctl sync' first", slot);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
     kv_set(&st, "active", slot);
     char key[8];
     snprintf(key, sizeof(key), "%s_tries", slot);
@@ -97,7 +113,9 @@ static int cmd_mark_good(void)
     kv_set(&st, key, "0");
     snprintf(key, sizeof(key), "%s_good", active);
     kv_set(&st, key, "1");
-    kv_set(&st, "last_good_epoch", xasprintf("%ld", (long)time(NULL)));
+    char epoch[32];
+    snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
+    kv_set(&st, "last_good_epoch", epoch);
     int rc = kv_save(&st, STATE);
     printf(rc == 0 ? "slot %s marked good\n" : "write failed\n", active);
     kv_free(&st); kv_free(&cfg);
@@ -110,6 +128,11 @@ static int cmd_rollback(void)
     if (load(&st, &cfg) < 0) return 1;
     const char *active = kv_get(&st, "active", "a");
     const char *other = strcmp(active, "a") ? "a" : "b";
+    if (!slot_bootable(other)) {
+        err("slot %s has no kernel; refusing to roll back", other);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
     kv_set(&st, "active", other);
     int rc = kv_save(&st, STATE);
     printf(rc == 0 ? "rolled back to slot %s\n" : "write failed\n", other);
@@ -160,7 +183,9 @@ static int cmd_sync(void)
     snprintf(key, sizeof(key), "%s_tries", other);
     kv_set(&st, key, "0");
     kv_set(&st, "synced_from", active);
-    kv_set(&st, "synced_epoch", xasprintf("%ld", (long)time(NULL)));
+    char epoch[32];
+    snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
+    kv_set(&st, "synced_epoch", epoch);
     int rc = kv_save(&st, STATE);
     printf("\nslot %s is now bootable (%d file(s), %d skipped)\n", other, ok, fail);
     if (rc != 0) err("failed to update slot state");

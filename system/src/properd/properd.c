@@ -20,6 +20,10 @@
 #define SERVICE_DIR "/etc/properos/services"
 #define STATE_DIR   "/run/properos"
 #define MAX_SERVICES 64
+/* 连续失败达到上限后不再自动重启，避免坏服务把 CPU 打满；
+ * 服务稳定运行超过 RESET_AFTER 秒后计数清零。 */
+#define MAX_RESTARTS 5
+#define RESET_AFTER  300
 
 typedef struct {
     char  name[64];
@@ -152,33 +156,62 @@ static void reap_children(void)
             int failed = !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
             warn("服务 %s 退出（code=%d）", s->name, s->exit_code);
 
+            /* 长时间稳定运行后再崩溃，不算「连续失败」 */
+            if (s->last_start && time(NULL) - s->last_start >= RESET_AFTER)
+                s->restarts = 0;
+
             int should = (s->restart == 2) || (s->restart == 1 && failed);
             if (should && !g_stop) {
-                int backoff = 1 << (s->restarts > 4 ? 4 : s->restarts);
-                if (backoff > 30) backoff = 30;
-                s->next_restart = time(NULL) + backoff;
-                s->restarts++;
-                warn("%d 秒后重启 %s（第 %d 次）", backoff, s->name, s->restarts);
+                if (s->restarts >= MAX_RESTARTS) {
+                    err("服务 %s 连续失败 %d 次，停止自动重启", s->name, s->restarts);
+                } else {
+                    int backoff = 1 << (s->restarts > 4 ? 4 : s->restarts);
+                    if (backoff > 30) backoff = 30;
+                    s->next_restart = time(NULL) + backoff;
+                    s->restarts++;
+                    warn("%d 秒后重启 %s（第 %d 次）", backoff, s->name, s->restarts);
+                }
             }
         }
     }
 }
 
+/* 追加到动态字符串；旧的固定 8 KiB 缓冲在服务名较多时会越界 */
+static void sb_append(char **buf, size_t *len, size_t *cap, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) { va_end(ap2); return; }
+    size_t need_sz = (size_t)need;
+    if (*len + need_sz + 1 > *cap) {
+        while (*len + need_sz + 1 > *cap) *cap *= 2;
+        *buf = xrealloc(*buf, *cap);
+    }
+    vsnprintf(*buf + *len, *cap - *len, fmt, ap2);
+    va_end(ap2);
+    *len += need_sz;
+}
+
 static void write_state(void)
 {
     mkdir_p(STATE_DIR, 0755);
-    size_t cap = 8192, len = 0;
+    size_t cap = 1024, len = 0;
     char *buf = xmalloc(cap);
-    len += (size_t)snprintf(buf + len, cap - len, "{\"generated\":%ld,\"services\":[", (long)time(NULL));
+    buf[0] = '\0';
+    sb_append(&buf, &len, &cap, "{\"generated\":%ld,\"services\":[", (long)time(NULL));
     for (int i = 0; i < g_nsvc; i++) {
         service_t *s = &g_svc[i];
-        len += (size_t)snprintf(buf + len, cap - len,
+        sb_append(&buf, &len, &cap,
             "%s{\"name\":\"%s\",\"state\":\"%s\",\"pid\":%d,\"restarts\":%d,\"exit\":%d}",
             i ? "," : "", s->name, s->running ? "running" : "stopped",
             s->pid, s->restarts, s->exit_code);
     }
-    snprintf(buf + len, cap - len, "]}");
-    write_file_atomic(STATE_DIR "/services.json", buf, strlen(buf));
+    sb_append(&buf, &len, &cap, "]}");
+    write_file_atomic(STATE_DIR "/services.json", buf, len);
     free(buf);
 }
 
@@ -189,9 +222,31 @@ static void reply(int fd, const char *fmt, ...)
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (n > 0) { ssize_t w = write(fd, buf, (size_t)n); (void)w; }
+    /* vsnprintf 返回的是「理想长度」，内容超长时大于缓冲区，
+     * 直接按它 write 会把栈上的越界数据发给客户端 */
+    if (n > 0) {
+        size_t len = (size_t)n;
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        ssize_t w = write(fd, buf, len); (void)w;
+    }
     const char *end = "\n.\n";
     ssize_t w = write(fd, end, 3); (void)w;
+}
+
+/* 异步启动应用：不能在守护进程里同步等待应用退出，否则整个
+ * 服务管理器（包括 socket 响应）会被一个长驻应用卡住。
+ * 用 execl 传参而不是 /bin/sh -c，避免应用 ID 里的元字符被解释。 */
+static int launch_app(const char *id)
+{
+    pid_t pid = fork();
+    if (pid < 0) { err("fork 失败: %s", strerror(errno)); return -1; }
+    if (pid == 0) {
+        setsid();
+        execl("/usr/bin/papp", "papp", "run", id, (char *)NULL);
+        _exit(127);
+    }
+    info("启动应用 %s (pid %d)", id, pid);
+    return 0;
 }
 
 static void handle_command(int fd)
@@ -216,6 +271,12 @@ static void handle_command(int fd)
 
     char name[64] = {0}, action[32] = {0};
     if (sscanf(cmd, "%31s %63s", action, name) == 2) {
+        /* launch 的目标是应用 ID，不要求先有同名服务 */
+        if (!strcmp(action, "launch")) {
+            reply(fd, launch_app(name) == 0 ? "OK 已启动" : "ERR 启动失败");
+            return;
+        }
+
         service_t *s = find_service(name);
         if (!s) { reply(fd, "ERR 未找到服务 %s", name); return; }
 
@@ -234,13 +295,6 @@ static void handle_command(int fd)
             stop_service(s);
             s->restart = 2;
             reply(fd, spawn_service(s) == 0 ? "OK 已重启" : "ERR 重启失败");
-        } else if (!strcmp(action, "launch")) {
-            /* 启动一个 .papp 应用：交给 papp 运行，服务化跟踪 */
-            char cmdline[600];
-            snprintf(cmdline, sizeof(cmdline), "/usr/bin/papp run %s", name);
-            char *argv[] = { "/bin/sh", "-c", cmdline, NULL };
-            int rc = run_cmd(argv);
-            reply(fd, rc == 0 ? "OK 已退出" : "ERR 退出码 %d", rc);
         } else {
             reply(fd, "ERR 未知命令");
         }
