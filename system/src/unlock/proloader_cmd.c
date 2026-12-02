@@ -54,7 +54,7 @@ static struct termios g_tty_old;
 #define ESP_DIR         "/boot/efi"
 #define ESP_UNLOCK      ESP_DIR "/proloader/unlock"
 #define UNLOCK_CONF     "/etc/properos/unlock.conf"
-#define DEFAULT_SERVER  "https://yunserverapi.properos.cn"
+#define DEFAULT_SERVER  "https://yunserverapi.properos.fun"
 #define VERIFY_PATH     "/api/v1/unlock/verify"
 
 /* 与系统绿色主题一致（Material Green 700/50/200） */

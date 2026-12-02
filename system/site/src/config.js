@@ -11,7 +11,7 @@ const path = require('path');
 const VERSION = '25.0.0';
 const BUILD_DATE = '2026-11-27';
 
-const DL_DIR = process.env.DL_DIR || path.resolve(__dirname, '../../dist');
+const DL_DIR = process.env.DL_DIR || path.resolve(__dirname, './dist');
 
 const PRODUCTS = [
   {
