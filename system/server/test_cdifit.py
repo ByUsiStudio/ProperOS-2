@@ -34,6 +34,13 @@ class MockHandler(BaseHTTPRequestHandler):
             return
         handler(self, body)
 
+    def do_GET(self):  # noqa: N802
+        handler = self.routes.get((self.command, self.path))
+        if handler is None:
+            self._reply({"code": 404, "msg": "not found"}, 404)
+            return
+        handler(self, "")
+
     def do_PUT(self):  # noqa: N802
         self.do_POST()
 
@@ -111,16 +118,36 @@ class CdifitTests(unittest.TestCase):
         def handler(h, body):
             self.assertEqual(h.headers.get("Authorization"), "Bearer at")
             h._reply({"sub": "u1", "name": "Alice", "email": "a@b.c"})
-        MockHandler.routes[("POST", "/api/v4/session/oauth/userinfo")] = handler
+        MockHandler.routes[("GET", "/api/v4/session/oauth/userinfo")] = handler
         info = cdifit.userinfo("at")
         self.assertEqual(info["email"], "a@b.c")
 
     def test_refresh(self):
-        MockHandler.routes[("PUT", "/api/v4/session/token/refresh")] = (
+        MockHandler.routes[("POST", "/api/v4/session/token/refresh")] = (
             lambda h, b: h._reply({"code": 0, "data": {
                 "access_token": "at2", "refresh_token": "rt2"}, "msg": ""}))
         data = cdifit.refresh("rt")
         self.assertEqual(data["access_token"], "at2")
+
+    def test_captcha(self):
+        MockHandler.routes[("GET", "/api/v4/site/captcha")] = (
+            lambda h, b: h._reply({"code": 0, "data": {
+                "image": "data:image/png;base64,xx", "ticket": "t1"}, "msg": ""}))
+        data = cdifit.captcha()
+        self.assertEqual(data["image"], "data:image/png;base64,xx")
+        self.assertEqual(data["ticket"], "t1")
+
+    def test_finish_2fa_body(self):
+        def handler(h, body):
+            data = json.loads(body)
+            self.assertEqual(data["opt"], "123456")
+            self.assertEqual(data["session_id"], "sess-1")
+            h._reply({"code": 0, "data": {
+                "user": {"id": "u1", "email": "a@b.c"},
+                "token": {"access_token": "at"}}, "msg": ""})
+        MockHandler.routes[("POST", "/api/v4/session/token/2fa")] = handler
+        info = cdifit.finish_2fa("sess-1", "123456")
+        self.assertEqual(info["access_token"], "at")
 
     def test_oauth_exchange_direct_token(self):
         def handler(h, body):
@@ -138,11 +165,19 @@ class CdifitTests(unittest.TestCase):
         self.assertIn("client_id=cid", url)
         self.assertIn("state=state1", url)
 
-    def test_register_is_rejected_without_local_register(self):
-        os.environ.pop("CDIFIT_ALLOW_LOCAL_REGISTER", None)
-        with self.assertRaises(cdifit.CdifitError) as ctx:
-            cdifit.register("abc", "password123")
-        self.assertEqual(ctx.exception.status, 501)
+    def test_sign_up_success(self):
+        def handler(h, body):
+            data = json.loads(body)
+            self.assertEqual(data["email"], "a@b.c")
+            self.assertEqual(data["captcha"], "abcd")
+            self.assertEqual(data["ticket"], "t1")
+            h._reply({"code": 0, "data": {
+                "id": "u1", "email": "a@b.c", "nickname": "Alice",
+                "status": "active"}, "msg": ""})
+        MockHandler.routes[("POST", "/api/v4/user")] = handler
+        info = cdifit.sign_up("a@b.c", "password123", "abcd", "t1")
+        self.assertEqual(info["id"], "u1")
+        self.assertEqual(info["status"], "active")
 
     def test_network_error_maps_502(self):
         os.environ["CDIFIT_API_BASE"] = "http://127.0.0.1:1"
