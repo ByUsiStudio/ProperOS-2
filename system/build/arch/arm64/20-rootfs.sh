@@ -8,7 +8,7 @@ ARCH=arm64
 export ARCH
 
 MIRROR="${DEBIAN_MIRROR_ARM64:-http://mirrors.cloud.tencent.com/debian}"
-PKGS="systemd,systemd-sysv,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,curl,wget,nano,less,\
+PKGS="systemd,systemd-sysv,systemd-timesyncd,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,curl,wget,nano,less,\
 openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,fuse-overlayfs,netavark,aardvark-dns,\
 nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,grub2-common,\
 console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail,\
@@ -79,6 +79,19 @@ if [ -x "$ROOT/usr/bin/sudo" ] && [ -x "$ROOT/usr/lib/properos/sudo-gate" ]; the
             >/dev/null 2>&1 || mv "$ROOT/usr/bin/sudo" "$ROOT/usr/bin/sudo.real"
     fi
     install -m 4755 "$ROOT/usr/lib/properos/sudo-gate" "$ROOT/usr/bin/sudo"
+fi
+
+# dpkg 全局劫持：apt 通过 Dir::Bin::dpkg 走 shim，但用户直接 `dpkg -i x.deb`
+# 绕过了 apt。把真实 dpkg 改名，/usr/bin/dpkg 换成 shim，所有 .deb 安装路径
+# 都会先转成 .ppkg（/var/cache/properos/ppkg），再交给真实 dpkg 落地。
+if [ -x "$ROOT/usr/lib/properos/dpkg-shim" ] && [ -x "$ROOT/usr/lib/properos/deb2ppkg" ]; then
+    if [ ! -e "$ROOT/usr/bin/dpkg.real" ]; then
+        chroot "$ROOT" dpkg-divert --divert /usr/bin/dpkg.real --rename /usr/bin/dpkg \
+            >/dev/null 2>&1 || mv "$ROOT/usr/bin/dpkg" "$ROOT/usr/bin/dpkg.real"
+    fi
+    install -m 0755 "$ROOT/usr/lib/properos/dpkg-shim" "$ROOT/usr/bin/dpkg"
+else
+    warn "缺少 dpkg-shim/deb2ppkg：直接 dpkg -i 不会转成 .ppkg"
 fi
 
 # 系统应用原生化：编译 apps-native/* 并覆盖 /opt/properos/apps 下的 JSON UI 版本。
@@ -189,10 +202,17 @@ nameserver 223.5.5.5
 nameserver 119.29.29.29
 nameserver 1.1.1.1
 RESOLV
-# 时间偏差同样会让 apt 报 Release file 过期，开机自动对时
+# 时间偏差同样会让 apt 报 Release file 过期，开机自动对时。
+# systemd-timesyncd 在 Debian 12 是独立包（只有 systemd 不含该二进制），
+# 漏装时这里的链接会指向不存在的单元，时钟永远停在上次关机的时间，
+# apt 就会以 "Release file ... is not valid yet" 失败。
 mkdir -p "$ROOT/etc/systemd/system/sysinit.target.wants"
 ln -sf /usr/lib/systemd/system/systemd-timesyncd.service \
        "$ROOT/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service" 2>/dev/null || true
+if [ ! -x "$ROOT/usr/lib/systemd/systemd-timesyncd" ] &&
+   [ ! -x "$ROOT/lib/systemd/systemd-timesyncd" ]; then
+    warn "systemd-timesyncd 未安装：APT 可能因时间不准而失败"
+fi
 
 rm -f "$ROOT/qemu-aarch64-static"
 rm -rf "$ROOT"/var/cache/apt/archives/*.deb

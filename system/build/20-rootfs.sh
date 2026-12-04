@@ -6,7 +6,7 @@ require debootstrap chroot
 if [ ! -d "$ROOTFS/etc" ]; then
     log "debootstrap $DEBIAN_SUITE → $ROOTFS"
     debootstrap --variant=minbase --arch=amd64 \
-        --include=systemd,systemd-sysv,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,\
+        --include=systemd,systemd-sysv,systemd-timesyncd,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,\
 curl,wget,nano,less,openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,\
 fuse-overlayfs,netavark,aardvark-dns,nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-pc-bin,grub-efi-amd64-bin,grub2-common,\
 console-setup,kbd,locales,tzdata,file,rsync,psmisc \
@@ -44,6 +44,15 @@ if [ -x "$ROOTFS/usr/bin/sudo" ] && [ -x "$ROOTFS/usr/lib/properos/sudo-gate" ];
     install -m 4755 "$ROOTFS/usr/lib/properos/sudo-gate" "$ROOTFS/usr/bin/sudo"
 fi
 
+log "dpkg 劫持（.deb 安装统一转 .ppkg）"
+if [ -x "$ROOTFS/usr/lib/properos/dpkg-shim" ] && [ -x "$ROOTFS/usr/lib/properos/deb2ppkg" ]; then
+    if [ ! -e "$ROOTFS/usr/bin/dpkg.real" ]; then
+        chroot "$ROOTFS" dpkg-divert --divert /usr/bin/dpkg.real --rename /usr/bin/dpkg \
+            >/dev/null 2>&1 || mv "$ROOTFS/usr/bin/dpkg" "$ROOTFS/usr/bin/dpkg.real"
+    fi
+    install -m 0755 "$ROOTFS/usr/lib/properos/dpkg-shim" "$ROOTFS/usr/bin/dpkg"
+fi
+
 log "部署容器运行时"
 install -D -m 0755 "$PROJECT/container/properos-container-setup" "$ROOTFS/usr/local/sbin/properos-container-setup"
 install -D -m 0755 "$PROJECT/container/properos-container" "$ROOTFS/usr/local/bin/properos-container"
@@ -73,6 +82,11 @@ cat > "$ROOTFS/etc/issue" <<'EOF'
 
 EOF
 sed -i "s/KVER_PLACEHOLDER/$KVER/" "$ROOTFS/etc/issue"
+
+log "启用时间同步（live 与安装后的系统都需要，否则 APT 会因时钟不准失败）"
+mkdir -p "$ROOTFS/etc/systemd/system/sysinit.target.wants"
+ln -sf /lib/systemd/system/systemd-timesyncd.service \
+    "$ROOTFS/etc/systemd/system/sysinit.target.wants/systemd-timesyncd.service" 2>/dev/null || true
 
 log "清理 live 环境残留"
 rm -rf "$ROOTFS/var/cache/apt/archives/"*.deb
