@@ -17,6 +17,8 @@
 #include "../common/sha256.h"
 
 #define DB_DIR "/var/lib/ppkg/db"
+/* /usr/bin/dpkg 已被 dpkg-shim 接管，真实 dpkg 固定在 dpkg.real */
+#define DPKG_REAL "/usr/bin/dpkg.real"
 
 /* -unpack-only：只解包不配置（apt 的 dpkg --unpack 阶段用） */
 static int g_unpack_only;
@@ -237,15 +239,29 @@ static int install_deb(const kvlist_t *info, const char *dir)
         }
     }
 
+    /* 必须是 dpkg.real：/usr/bin/dpkg 现在是 dpkg-shim，再调它会无限递归。 */
     info("%s %s %s", g_unpack_only ? "解包" : "安装", name, ver);
-    if (g_unpack_only) {
-        char *argv[] = { "/usr/bin/dpkg", "--unpack", deb, NULL };
-        if (run_cmd(argv) != 0) { err("dpkg --unpack 失败"); return 1; }
-    } else {
-        char *argv[] = { "/usr/bin/dpkg", "-i", deb, NULL };
-        int rc = run_cmd(argv);
-        if (rc != 0) { err("dpkg 返回 %d（依赖不满足时请先 apt-get -f install）", rc); return 1; }
+    char *argv[16];
+    int n = 0;
+    argv[n++] = (char *)DPKG_REAL;
+    argv[n++] = g_unpack_only ? (char *)"--unpack" : (char *)"-i";
+    /* dpkg-shim 把 apt 传来的 --force-* 通过环境变量转交，
+     * 保证 conffile 策略（--force-confdef/--force-confold）继续生效。 */
+    const char *flags = getenv("PROPEROS_DPKG_FLAGS");
+    char *copy = (flags && *flags) ? xstrdup(flags) : NULL;
+    if (copy) {
+        char *save = NULL;
+        for (char *f = strtok_r(copy, "\n", &save); f && n < (int)ARRAY_LEN(argv) - 2;
+             f = strtok_r(NULL, "\n", &save)) {
+            f = trim(f);
+            if (*f) argv[n++] = f;
+        }
     }
+    argv[n++] = deb;
+    argv[n] = NULL;
+    int rc = run_cmd(argv);
+    free(copy);
+    if (rc != 0) { err("dpkg 返回 %d（依赖不满足时请先 apt-get -f install）", rc); return 1; }
 
     db_write_deb(name, info);
     return 0;
@@ -350,7 +366,7 @@ static int do_remove(const char *name)
         int isdeb = !strcmp(kv_get(&info, "format", "payload"), "deb");
         kv_free(&info);
         if (isdeb) {
-            char *argv[] = { "/usr/bin/dpkg", "--purge", (char *)name, NULL };
+            char *argv[] = { (char *)DPKG_REAL, "--purge", (char *)name, NULL };
             if (run_cmd(argv) != 0) { err("dpkg --purge 失败"); return 1; }
             run_shell(xasprintf("rm -rf '%s'", db));
             printf("已卸载 %s（经 dpkg purge）\n", name);
