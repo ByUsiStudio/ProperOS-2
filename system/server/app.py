@@ -602,15 +602,54 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- API 实现 --------------------------------------------------------- #
     def _api_register(self, request: Request, match: Any, head_only: bool) -> None:
-        if cdifit.enabled():
-            raise ApiError(
-                501,
-                "register_via_cdifit",
-                "账户由 Cdifit 统一管理，请先到 https://www.cdifit.cn 注册，再回来登录",
-            )
         data = self._read_json()
-        username = data.get("username")
         password = data.get("password")
+        now = auth.utcnow_iso()
+
+        # CDIFIT_MODE=proxy：直接调用 Cloudreve v4 的 POST /api/v4/user 注册，
+        # 本地只保存镜像用户与随机密码，绝不保存第三方密码。
+        if cdifit.enabled():
+            email = data.get("email") or data.get("username")
+            if not isinstance(email, str) or "@" not in email:
+                raise ApiError(400, "invalid_email", "请输入 Cdifit 邮箱地址")
+            email = email.strip().lower()
+            if not isinstance(password, str) or not password:
+                raise ApiError(400, "invalid_password", "请输入密码")
+            try:
+                upstream = cdifit.sign_up(
+                    email,
+                    password,
+                    str(data.get("captcha") or ""),
+                    str(data.get("ticket") or ""),
+                )
+            except cdifit.CdifitError as exc:
+                if exc.code in cdifit.CAPTCHA_CODES:
+                    raise ApiError(400, "captcha_required", exc.message)
+                raise ApiError(exc.status, "cdifit_error", exc.message)
+            username = _mirror_name(
+                str(upstream.get("nickname") or ""),
+                str(upstream.get("email") or email),
+            )
+            with db.session(self.server.config.db_path) as conn:
+                user = db.find_user_by_username(conn, username)
+                if user is None:
+                    db.create_user(
+                        conn, username, auth.hash_password(auth.new_token(24)), now
+                    )
+                    user = db.find_user_by_username(conn, username)
+            self._send_json(
+                201,
+                {
+                    "user_id": int(user["id"]),
+                    "username": username,
+                    "email": email,
+                    "activated": upstream.get("status") == "active",
+                },
+                head_only=head_only,
+            )
+            return
+
+        username = data.get("username")
         if not auth.valid_username(username):
             raise ApiError(
                 400,
@@ -620,18 +659,10 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.valid_password(password):
             raise ApiError(400, "invalid_password", "密码至少 8 位（最多 1024 位）")
 
-        now = auth.utcnow_iso()
-        if cdifit.enabled():
-            try:
-                cdifit.register(username, password)
-            except cdifit.CdifitError as exc:
-                raise ApiError(exc.status, "upstream_error", exc.message)
-        # 上游账户存在时本地只保存镜像用户与随机密码，绝不保存第三方密码
-        local_password = auth.new_token(24) if cdifit.enabled() else password
         with db.session(self.server.config.db_path) as conn:
             try:
                 user_id = db.create_user(
-                    conn, username, auth.hash_password(local_password), now
+                    conn, username, auth.hash_password(password), now
                 )
             except sqlite3.IntegrityError:
                 raise ApiError(409, "username_taken", "用户名已被占用")
@@ -661,8 +692,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(account, str) or "@" not in account:
                 raise ApiError(400, "invalid_email", "Cdifit 登录需要邮箱地址")
             try:
-                upstream = cdifit.password_login(account, password)
+                upstream = cdifit.password_login(
+                    account,
+                    password,
+                    str(data.get("captcha") or ""),
+                    str(data.get("ticket") or ""),
+                )
             except cdifit.CdifitError as exc:
+                if exc.code in cdifit.CAPTCHA_CODES:
+                    raise ApiError(400, "captcha_required", exc.message)
                 if exc.code == 203 and isinstance(exc.data, str):
                     raise ApiError(
                         428,
@@ -726,6 +764,16 @@ class Handler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
+    def _api_cdifit_captcha(self, request: Request, match: Any,
+                            head_only: bool) -> None:
+        if not cdifit.enabled():
+            raise ApiError(503, "cdifit_disabled", "未启用 Cdifit 账户对接")
+        try:
+            data = cdifit.captcha()
+        except cdifit.CdifitError as exc:
+            raise ApiError(exc.status, "cdifit_error", exc.message)
+        self._send_json(200, data, head_only=head_only)
+
     def _api_cdifit_start(self, request: Request, match: Any, head_only: bool) -> None:
         if not cdifit.enabled():
             raise ApiError(503, "cdifit_disabled", "未启用 Cdifit 账户对接")
@@ -786,12 +834,14 @@ class Handler(BaseHTTPRequestHandler):
         if not cdifit.enabled():
             raise ApiError(503, "cdifit_disabled", "未启用 Cdifit 账户对接")
         data = self._read_json()
-        session = data.get("session")
-        code = data.get("code")
-        if not isinstance(session, str) or not isinstance(code, str):
-            raise ApiError(400, "invalid_request", "session/code 必须是字符串")
+        session_id = data.get("session_id") or data.get("session")
+        code = data.get("code") or data.get("opt")
+        if not isinstance(session_id, str) or not session_id:
+            raise ApiError(400, "invalid_request", "session_id 必须是字符串")
+        if not isinstance(code, str) or not code:
+            raise ApiError(400, "invalid_request", "验证码必须是字符串")
         try:
-            upstream = cdifit.finish_2fa(session, code)
+            upstream = cdifit.finish_2fa(session_id, code)
         except cdifit.CdifitError as exc:
             raise ApiError(exc.status, "cdifit_error", exc.message)
         mirror = _mirror_name(upstream.get("nickname", ""),
@@ -1173,6 +1223,7 @@ API_ROUTES = (
     (re.compile(r"^/api/v1/register$"), {"POST"}, "_api_register"),
     (re.compile(r"^/api/v1/login$"), {"POST"}, "_api_login"),
     (re.compile(r"^/api/v1/config$"), {"GET", "HEAD"}, "_api_config"),
+    (re.compile(r"^/api/v1/cdifit/captcha$"), {"GET", "HEAD"}, "_api_cdifit_captcha"),
     (re.compile(r"^/api/v1/cdifit/oauth/start$"), {"GET"}, "_api_cdifit_start"),
     (re.compile(r"^/api/v1/cdifit/oauth/callback$"), {"GET"}, "_api_cdifit_callback"),
     (re.compile(r"^/api/v1/cdifit/2fa$"), {"POST"}, "_api_cdifit_2fa"),
