@@ -60,10 +60,10 @@ proloader --version | --help
 
 默认值：`https://yunserverapi.520world.top`。
 
-设备码：按 `SoC/设备树 serial-number > DMI product_uuid > eMMC CID > machine-id`
+设备码：按 `SoC/设备树 serial-number > DMI product_uuid > eMMC CID`
 的顺序取硬件唯一标识，做 SHA-256 后取前 16 个十六进制字符转大写，按 `4-4-4-4`
-分组，例如 `A1B2-C3D4-E5F6-7890`。优先使用硬件标识是为了让设备码在重启、
-重装、重建数据分区后都保持不变。
+分组，例如 `A1B2-C3D4-E5F6-7890`。设备码只依赖硬件，重启、重装、重建数据
+分区后都保持不变；完全取不到硬件标识时（如部分虚拟机）使用固定兜底标识。
 
 ## 校验协议与兼容性
 

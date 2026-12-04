@@ -446,8 +446,10 @@ int properos_hwid(char *out, size_t cap)
     if (!out || cap == 0) return -1;
     out[0] = '\0';
 
-    /* 顺序即优先级：SoC/设备树序列号在重启、重装后都不变；
-     * machine-id 放最后，因为它是 /data 首次播种时生成的，换数据分区就会变。 */
+    /* 顺序即优先级：这些标识都来自固件/存储硬件，重启、重装、换数据分区
+     * 都不会变。刻意不把 /etc/machine-id 放进候选：它位于 /data，首次
+     * 播种时生成，而且引导阶段（initramfs）根本读不到，两处算出的设备码
+     * 会不一致。都没有时返回 -1，由调用方使用固定的「未知硬件」标识。 */
     static const char *const src[] = {
         "/sys/firmware/devicetree/base/serial-number",
         "/proc/device-tree/serial-number",
@@ -455,7 +457,6 @@ int properos_hwid(char *out, size_t cap)
         "/sys/class/dmi/id/product_serial",
         "/sys/block/mmcblk0/device/cid",
         "/sys/block/mmcblk1/device/cid",
-        "/etc/machine-id",
     };
     for (size_t i = 0; i < ARRAY_LEN(src); i++) {
         if (read_identity(src[i], out, cap) == 0) return 0;
