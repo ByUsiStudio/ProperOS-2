@@ -53,10 +53,6 @@
   }
 
   function setMode(mode) {
-    if (mode === "register" && config.cdifit) {
-      msg("账户由 Cdifit 统一管理，请点击上方「去 Cdifit 注册账户」", true);
-      return;
-    }
     state.mode = mode;
     $("tabLogin").classList.toggle("on", mode === "login");
     $("tabRegister").classList.toggle("on", mode === "register");
@@ -67,15 +63,9 @@
 
   function applyCdifitMode() {
     if (!config.cdifit) return;
-    $("userLabel").textContent = "Cdifit 邮箱";
-    $("username").type = "email";
-    $("username").placeholder = "name@example.com";
-    $("username").autocomplete = "email";
-    $("username").removeAttribute("minlength");
-    $("username").removeAttribute("maxlength");
+    $("userLabel").textContent = "账户";
     $("cdifitLogin").classList.remove("hidden");
     $("goRegister").classList.remove("hidden");
-    $("tabRegister").textContent = "Cdifit 注册";
     $("password").autocomplete = "current-password";
   }
 
@@ -83,7 +73,6 @@
     try {
       Object.assign(config, await api("/api/v1/config"));
     } catch (_) {
-      /* 后端不可达时保持本地登录表单 */
     }
     applyCdifitMode();
   }
@@ -93,15 +82,7 @@
     const account = $("username").value.trim();
     const password = $("password").value;
 
-    if (config.cdifit) {
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(account)) {
-        msg("请输入 Cdifit 邮箱地址");
-        return;
-      }
-    } else if (!/^[a-z][a-z0-9_.-]{2,31}$/.test(account)) {
-      msg("用户名需小写字母开头，3-32 位，仅 a-z 0-9 _ . -");
-      return;
-    }
+    if (!account) { msg("请输入用户名或邮箱"); return; }
     if (!password) { msg("请输入密码"); return; }
 
     $("submitBtn").disabled = true;

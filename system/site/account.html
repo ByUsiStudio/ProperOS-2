@@ -81,11 +81,10 @@ footer a{color:var(--green);text-decoration:none}
 
     <form id="authForm" autocomplete="on">
       <label id="userLabel" for="username">用户名</label>
-      <input id="username" name="username" autocomplete="username" required minlength="3"
-             maxlength="32" placeholder="3-32 位，小写字母开头">
+      <input id="username" name="username" autocomplete="username" required placeholder="用户名">
       <label for="password">密码</label>
       <input id="password" name="password" type="password" autocomplete="current-password"
-             required minlength="8" placeholder="至少 8 位">
+             required placeholder="密码">
       <button id="submitBtn" class="primary" type="submit">登录</button>
       <div id="msg" class="msg" role="status"></div>
     </form>
