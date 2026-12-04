@@ -1,14 +1,16 @@
 """Cdifit（Cloudreve v4）账户 API 适配层。
 
 真实服务在 https://www.cdifit.cn，接口文档在 https://docs.cdifit.com。
-本模块对接的是 Cloudreve v4 的 JSON API：
+本模块对接的是 Cloudreve v4 的 JSON API（以 cloudrevev4.apifox.cn 为准）：
 
-    密码登录   POST /api/v4/session/token              {"email","password"[,"captcha","ticket"]}
-    2FA 完成   POST /api/v4/session/token/2fa          {"session","code"}
-    刷新令牌   PUT  /api/v4/session/token/refresh      {"refresh_token"}
-    退出登录   DELETE /api/v4/session/token            Authorization: Bearer
-    用户信息   POST /api/v4/session/oauth/userinfo     Authorization: Bearer
-    OAuth 换码 POST /api/v4/session/oauth/token        form: grant_type/client_id/client_secret/code
+    密码登录   POST   /api/v4/session/token            {"email","password"[,"captcha","ticket"]}
+    2FA 完成   POST   /api/v4/session/token/2fa        {"opt","session_id"}
+    刷新令牌   POST   /api/v4/session/token/refresh    {"refresh_token"}
+    退出登录   DELETE /api/v4/session/token            {"refresh_token"}
+    用户信息   GET    /api/v4/session/oauth/userinfo   Authorization: Bearer
+    注册账户   POST   /api/v4/user                     {"email","password","language"[,"captcha","ticket"]}
+    获取验证码 GET    /api/v4/site/captcha             -> {"image","ticket"}
+    OAuth 换码 POST   /api/v4/session/oauth/token      form: grant_type/client_id/client_secret/code
 
 除 OAuth 换码外，响应统一为 {"code":0,"data":...,"msg":""}；
 除 HTTP 状态码外还要看 code（40020 凭据错误、40026 验证码、203 需要 2FA 等）。
@@ -116,13 +118,20 @@ def _try_json(raw: bytes) -> Any:
 _CODE_MESSAGES = {
     40017: "Cdifit 账户已被封禁",
     40018: "Cdifit 账户未激活",
+    40019: "Cdifit 未开启该功能",
     40020: "Cdifit 邮箱或密码错误",
     40021: "Cdifit 用户不存在",
     40022: "2FA 验证码错误",
-    40026: "Cdifit 要求图形验证码，请改用 Cdifit OAuth 登录",
-    40027: "Cdifit 验证码已刷新，请重试",
+    40026: "请输入正确的图形验证码",
+    40027: "图形验证码已刷新，请重新输入",
+    40032: "该邮箱已在 Cdifit 注册",
+    40033: "验证邮件发送过于频繁，请稍后再试",
+    40034: "Cdifit 账户无法激活，请联系 Cdifit",
     40069: "Cdifit 密码错误",
 }
+
+# 需要前端重新获取图形验证码的业务码
+CAPTCHA_CODES = (40026, 40027)
 
 
 def _unwrap(payload: Dict[str, Any]) -> Any:
@@ -136,21 +145,30 @@ def _unwrap(payload: Dict[str, Any]) -> Any:
     message = str(_CODE_MESSAGES.get(code) or payload.get("msg") or "Cdifit 请求失败")
     if code in (40020, 40021, 40069):
         status = 401
-    elif code == 40026 or code == 40027:
+    elif code in CAPTCHA_CODES:
         status = 400
     elif code == 203:
         status = 428            # 需要 2FA
-    elif code == 40017 or code == 40018:
+    elif code in (40017, 40018, 40019, 40034):
         status = 403
+    elif code == 40032:
+        status = 409
+    elif code == 40033:
+        status = 429
     else:
         status = 502
     raise CdifitError(status, message, code=code, data=payload.get("data"))
 
 
-def password_login(account: str, password: str) -> Dict[str, Any]:
+def password_login(account: str, password: str, captcha: str = "",
+                   ticket: str = "") -> Dict[str, Any]:
     """Cloudreve 密码登录。account 为邮箱（也兼容用户名，服务端按邮箱校验）。"""
-    data = _unwrap(_request("POST", "/api/v4/session/token",
-                            json_body={"email": account, "password": password}))
+    body: Dict[str, Any] = {"email": account, "password": password}
+    if captcha:
+        body["captcha"] = captcha
+    if ticket:
+        body["ticket"] = ticket
+    data = _unwrap(_request("POST", "/api/v4/session/token", json_body=body))
     if not isinstance(data, dict):
         raise CdifitError(502, "Cdifit 登录响应缺少 data")
     user = data.get("user") or {}
@@ -166,9 +184,9 @@ def password_login(account: str, password: str) -> Dict[str, Any]:
     }
 
 
-def finish_2fa(session: str, code: str) -> Dict[str, Any]:
+def finish_2fa(session_id: str, code: str) -> Dict[str, Any]:
     data = _unwrap(_request("POST", "/api/v4/session/token/2fa",
-                            json_body={"session": session, "code": code}))
+                            json_body={"opt": code, "session_id": session_id}))
     if not isinstance(data, dict):
         raise CdifitError(502, "Cdifit 2FA 响应缺少 data")
     user = data.get("user") or {}
@@ -183,7 +201,7 @@ def finish_2fa(session: str, code: str) -> Dict[str, Any]:
 
 
 def userinfo(access_token: str) -> Dict[str, Any]:
-    data = _request("POST", "/api/v4/session/oauth/userinfo", token=access_token)
+    data = _request("GET", "/api/v4/session/oauth/userinfo", token=access_token)
     if not isinstance(data, dict):
         raise CdifitError(502, "Cdifit 用户信息响应无效")
     if "code" in data and int(data.get("code", 0)) != 0:
@@ -192,7 +210,7 @@ def userinfo(access_token: str) -> Dict[str, Any]:
 
 
 def refresh(refresh_token: str) -> Dict[str, Any]:
-    payload = _request("PUT", "/api/v4/session/token/refresh",
+    payload = _request("POST", "/api/v4/session/token/refresh",
                        json_body={"refresh_token": refresh_token})
     if isinstance(payload, dict) and "code" in payload:
         data = _unwrap(payload)
@@ -203,9 +221,10 @@ def refresh(refresh_token: str) -> Dict[str, Any]:
     return data
 
 
-def sign_out(access_token: str) -> None:
+def sign_out(refresh_token: str) -> None:
     try:
-        _request("DELETE", "/api/v4/session/token", token=access_token)
+        _request("DELETE", "/api/v4/session/token",
+                 json_body={"refresh_token": refresh_token})
     except CdifitError:
         pass
 
@@ -246,11 +265,29 @@ def oauth_exchange(code: str) -> Dict[str, Any]:
     return payload
 
 
-def register(username: str, password: str) -> Dict[str, Any]:
-    """Cloudreve v4 文档没有公开注册 API；未开通时明确拒绝。"""
-    if _env("CDIFIT_ALLOW_LOCAL_REGISTER", "0") in ("1", "true", "yes"):
-        return {"username": username}
-    raise CdifitError(
-        501,
-        "Cdifit 不提供公开注册 API，请先到 https://www.cdifit.cn 注册账户，再回来登录",
-    )
+def captcha() -> Dict[str, Any]:
+    """获取图形验证码：返回 {"image": dataURI, "ticket": ...}。"""
+    data = _unwrap(_request("GET", "/api/v4/site/captcha"))
+    if not isinstance(data, dict):
+        raise CdifitError(502, "Cdifit 验证码响应无效")
+    return {"image": str(data.get("image") or ""), "ticket": str(data.get("ticket") or "")}
+
+
+def sign_up(email: str, password: str, captcha_value: str = "",
+            ticket: str = "", language: str = "zh-CN") -> Dict[str, Any]:
+    """Cdifit 注册（POST /api/v4/user）。
+
+    若站点开启了图形验证码或邮件激活，需同时提供 captcha/ticket。
+    成功时返回新建的用户对象；需要邮件激活时 status 为 inactive。
+    """
+    body: Dict[str, Any] = {
+        "email": email,
+        "password": password,
+        "language": language,
+    }
+    if captcha_value:
+        body["captcha"] = captcha_value
+    if ticket:
+        body["ticket"] = ticket
+    data = _unwrap(_request("POST", "/api/v4/user", json_body=body))
+    return data if isinstance(data, dict) else {}

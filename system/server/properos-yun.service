@@ -30,6 +30,12 @@ Environment=PROPEROS_PACKAGES_DIR=/opt/properos/server/packages
 Environment=PROPEROS_COOKIE_SECURE=0
 Environment=PROPEROS_TRUST_PROXY=0
 Environment=PYTHONUNBUFFERED=1
+# 账户由 Cdifit 统一管理（邮箱密码走 cdifit.cn 校验，本地只存镜像用户）
+Environment=CDIFIT_MODE=proxy
+Environment=CDIFIT_REDIRECT_URI=https://yunserverapi.520world.top/api/v1/cdifit/oauth/callback
+# Cdifit OAuth 应用凭据：不填则「使用 Cdifit 账户登录」不可用，只能用邮箱密码登录
+#Environment=CDIFIT_CLIENT_ID=
+#Environment=CDIFIT_CLIENT_SECRET=
 
 ExecStart=/usr/bin/python3 /opt/properos/server/app.py
 Restart=on-failure
