@@ -91,6 +91,12 @@ int umount_all(const char *target);
 int is_mountpoint(const char *path);
 int wait_for_path(const char *path, int timeout_ms);
 
+/* ---------- 设备标识 ---------- */
+/* 读取稳定的硬件唯一标识：SoC/设备树序列号 > DMI UUID > eMMC CID > machine-id。
+ * 成功返回 0 并把标识写入 out；全部缺失返回 -1。
+ * 注意：不要用随机数或临时 /run 内容，否则设备码每次重启都会变。 */
+int   properos_hwid(char *out, size_t cap);
+
 /* ---------- 杂项 ---------- */
 const char *human_size(uint64_t bytes, char *buf, size_t buflen);
 int   parse_bool(const char *s, int def);

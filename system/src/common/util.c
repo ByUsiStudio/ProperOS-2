@@ -425,6 +425,45 @@ int wait_for_path(const char *path, int timeout_ms)
     return -1;
 }
 
+/* ---------- 设备标识 ---------- */
+static int read_identity(const char *path, char *out, size_t cap)
+{
+    char *s = read_file(path, NULL);
+    if (!s) return -1;
+    /* DT 属性是 NUL 结尾的字符串，可能带尾部空白；只取第一行 */
+    size_t n = strcspn(s, "\r\n");
+    if (n == 0 || n >= cap) { free(s); return -1; }
+    memcpy(out, s, n);
+    out[n] = '\0';
+    free(s);
+    char *t = trim(out);
+    if (t != out) memmove(out, t, strlen(t) + 1);
+    return out[0] ? 0 : -1;
+}
+
+int properos_hwid(char *out, size_t cap)
+{
+    if (!out || cap == 0) return -1;
+    out[0] = '\0';
+
+    /* 顺序即优先级：SoC/设备树序列号在重启、重装后都不变；
+     * machine-id 放最后，因为它是 /data 首次播种时生成的，换数据分区就会变。 */
+    static const char *const src[] = {
+        "/sys/firmware/devicetree/base/serial-number",
+        "/proc/device-tree/serial-number",
+        "/sys/class/dmi/id/product_uuid",
+        "/sys/class/dmi/id/product_serial",
+        "/sys/block/mmcblk0/device/cid",
+        "/sys/block/mmcblk1/device/cid",
+        "/etc/machine-id",
+    };
+    for (size_t i = 0; i < ARRAY_LEN(src); i++) {
+        if (read_identity(src[i], out, cap) == 0) return 0;
+    }
+    out[0] = '\0';
+    return -1;
+}
+
 /* ---------- 杂项 ---------- */
 void sleep_ms(int ms)
 {
