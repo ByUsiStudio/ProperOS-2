@@ -28,4 +28,7 @@ void wl_close(gfx_t *g);
 /* 取输入事件，签名与 input_poll 一致 */
 int  wl_poll_events(input_t *in, in_event_t *out, int max, int timeout_ms);
 
+/* 合成器是否请求关闭窗口 */
+int  wl_close_requested(void);
+
 #endif /* PROPEROS_WL_H */

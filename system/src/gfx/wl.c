@@ -40,6 +40,7 @@ struct wlctx {
     struct xdg_surface   *xs;
     struct xdg_toplevel  *tl;
     struct wl_buffer     *buf;
+    gfx_t *gf;          /* 回写尺寸到 gfx_t，供应用每帧重新布局 */
 
     void  *pix;
     size_t pixlen;
@@ -421,7 +422,12 @@ int wl_open(gfx_t *g, const char *title)
 
     xdg_toplevel_set_title(c->tl, title ? title : "ProperOS");
     xdg_toplevel_set_app_id(c->tl, "properos-app");
-    xdg_toplevel_set_fullscreen(c->tl, NULL);
+    /* 只最大化，不 fullscreen：Plasma Mobile 的顶部状态栏/底部手势区由
+     * phone shell 绘制，fullscreen 会把它们一起盖住（表现为「看不到桌面
+     * 元素、也无法上滑退出」）。同时给出最小尺寸，避免 shell 把窗口压成
+     * 一条窄缝后应用布局崩坏。 */
+    xdg_toplevel_set_min_size(c->tl, 320, 480);
+    xdg_toplevel_set_maximized(c->tl);
     wl_surface_commit(c->surf);
 
     /* TCG / 软件渲染下首帧 configure 可能要十几秒，超时给足 */
@@ -450,6 +456,7 @@ int wl_open(gfx_t *g, const char *title)
     wl_in.n = 1;
     q_reset();
 
+    c->gf = g;
     g->wl = c;
     g->fd = wl_display_get_fd(c->dpy);
     g->w = c->w;
@@ -509,6 +516,28 @@ void wl_close(gfx_t *g)
     G = NULL;
 }
 
+/* 合成器给出新尺寸后重建共享缓冲并同步 gfx_t；应用在下一帧就能读到
+ * 新的 g.w/g.h（旋转、分屏、返回桌面再进入都会触发）。 */
+static void apply_pending_size(struct wlctx *c)
+{
+    if (!c || !c->gf || c->closed) return;
+    if (c->pw <= 0 || c->ph <= 0) return;
+    if (c->pw == c->w && c->ph == c->h) return;
+    if (make_buffer(c, c->pw, c->ph) < 0) return;
+
+    memset(c->pix, 0, c->pixlen);
+    c->gf->w = c->w;
+    c->gf->h = c->h;
+    c->gf->line = c->w * 4;
+    c->gf->size = c->pixlen;
+    c->gf->mem = c->pix;
+
+    wl_surface_attach(c->surf, c->buf, 0, 0);
+    wl_surface_damage(c->surf, 0, 0, c->w, c->h);
+    wl_surface_commit(c->surf);
+    wl_display_flush(c->dpy);
+}
+
 int wl_poll_events(input_t *in, in_event_t *out, int max, int timeout_ms)
 {
     (void)in;
@@ -530,6 +559,13 @@ int wl_poll_events(input_t *in, in_event_t *out, int max, int timeout_ms)
     else
         wl_display_dispatch_pending(c->dpy);
 
+    apply_pending_size(c);
     q_flush_to(out + n, max - n, &k);
     return n + k;
+}
+
+/* 合成器请求关闭窗口（点关闭按钮 / phone shell 上滑关闭应用）。 */
+int wl_close_requested(void)
+{
+    return G && G->closed;
 }

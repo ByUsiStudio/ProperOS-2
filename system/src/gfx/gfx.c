@@ -96,6 +96,15 @@ int gfx_open(gfx_t *g, const char *dev)
     return 0;
 }
 
+int gfx_close_requested(const gfx_t *g)
+{
+#ifdef PROPEROS_WAYLAND
+    if (g && g->wl) return wl_close_requested();
+#endif
+    (void)g;
+    return 0;
+}
+
 int gfx_offscreen(gfx_t *g, int w, int h)
 {
     memset(g, 0, sizeof(*g));

@@ -55,6 +55,8 @@ int  gfx_offscreen(gfx_t *g, int w, int h);
 int  gfx_save_bmp(gfx_t *g, const char *path);
 void gfx_close(gfx_t *g);
 void gfx_flush(gfx_t *g);
+/* 合成器请求关闭窗口时返回 1（应用据此退出主循环） */
+int  gfx_close_requested(const gfx_t *g);
 void gfx_set_clip(gfx_t *g, int x, int y, int w, int h);
 void gfx_reset_clip(gfx_t *g);
 
