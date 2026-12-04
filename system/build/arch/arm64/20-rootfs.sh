@@ -122,6 +122,19 @@ else
     warn "未提供 STORE_PUB 或 $WORK/keys/store.pub：系统将拒绝安装任何未签名软件"
 fi
 
+# 内置 SSL 证书包：jspk / ppkg / proloader 的 HTTPS 下载与校验都依赖它。
+# 若 debootstrap 阶段 ca-certificates 的 postinst 没跑成，这里补一次生成，
+# 并固定复制到 /usr/lib/properos/ssl，避免 /etc/ssl 被裁剪后不可用。
+if [ ! -f "$ROOT/etc/ssl/certs/ca-certificates.crt" ]; then
+    chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || warn "update-ca-certificates 失败"
+fi
+if [ -f "$ROOT/etc/ssl/certs/ca-certificates.crt" ]; then
+    install -Dm644 "$ROOT/etc/ssl/certs/ca-certificates.crt" \
+        "$ROOT/usr/lib/properos/ssl/ca-certificates.crt"
+else
+    warn "缺少 CA 证书包：HTTPS 软件源与商店将无法校验证书"
+fi
+
 log "复制系统骨架"
 cp -a "$REPO/overlay/." "$ROOT/"
 chmod 0755 "$ROOT/usr/lib/properos/firstboot" "$ROOT/usr/lib/properos/proloader" \

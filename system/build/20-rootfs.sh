@@ -53,6 +53,15 @@ if [ -x "$ROOTFS/usr/lib/properos/dpkg-shim" ] && [ -x "$ROOTFS/usr/lib/properos
     install -m 0755 "$ROOTFS/usr/lib/properos/dpkg-shim" "$ROOTFS/usr/bin/dpkg"
 fi
 
+log "内置 SSL CA 证书包"
+if [ ! -f "$ROOTFS/etc/ssl/certs/ca-certificates.crt" ]; then
+    chroot "$ROOTFS" update-ca-certificates >/dev/null 2>&1 || true
+fi
+if [ -f "$ROOTFS/etc/ssl/certs/ca-certificates.crt" ]; then
+    install -D -m 0644 "$ROOTFS/etc/ssl/certs/ca-certificates.crt" \
+        "$ROOTFS/usr/lib/properos/ssl/ca-certificates.crt"
+fi
+
 log "部署容器运行时"
 install -D -m 0755 "$PROJECT/container/properos-container-setup" "$ROOTFS/usr/local/sbin/properos-container-setup"
 install -D -m 0755 "$PROJECT/container/properos-container" "$ROOTFS/usr/local/bin/properos-container"
