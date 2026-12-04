@@ -70,17 +70,21 @@ static struct termios g_tty_old;
 
 enum {
     PAGE_READY = 0,     /* 已解锁 */
-    PAGE_INPUT,         /* 输入密钥 */
+    PAGE_INPUT,         /* 输入密钥 + 设置回锁密码 */
     PAGE_VERIFY,        /* 等待服务器 */
     PAGE_SUCCESS,       /* 成功，2 秒后退出 */
+    PAGE_RELOCK,        /* 输入回锁密码 */
 };
 
 typedef struct {
     int unlocked;
+    int tampered;               /* 记录存在但签名/设备码不匹配 */
     char epoch[48];
     char device[32];
     char key_id[128];
     char user[128];
+    char relock_salt[24];
+    char relock_hash[80];
 } unlock_state_t;
 
 typedef struct {
@@ -169,25 +173,31 @@ static void sanitize_value(const char *in, char *out, size_t cap)
 
 /* ---------------- 设备码 ---------------- */
 
+/* 固件里编译进 ProLoader 解锁记录的校验盐。它只用于防止「手工 touch
+ * 一个 unlock 文件」这类伪造，不是硬件信任根；真正不可伪造需要
+ * RPMB / eFuse 里的密钥，见更新清单第 5 条。 */
+#define UNLOCK_PEPPER "properos-unlock-record-v1:9f2c7a41d8b6e053"
+
+static void hwid_string(char *out, size_t cap)
+{
+    if (properos_hwid(out, cap) < 0) setstr(out, cap, "properos-unknown-hwid");
+}
+
+/* 设备码 = SHA-256(硬件唯一标识) 前 16 位十六进制。
+ * 硬件标识优先 SoC/DT 序列号，machine-id 只作兜底——后者位于 /data，
+ * 数据分区被重建时就会变，正是「设备码每次重启都变」的根因。 */
 static void device_id(char out[32])
 {
-    char machine[160] = {0};
-    char uuid[160] = {0};
+    char hw[256];
+    hwid_string(hw, sizeof(hw));
 
-    char *raw = read_file("/etc/machine-id", NULL);
-    if (raw) { setstr(machine, sizeof(machine), trim(raw)); free(raw); }
-    raw = read_file("/sys/class/dmi/id/product_uuid", NULL);
-    if (raw) { setstr(uuid, sizeof(uuid), trim(raw)); free(raw); }
-
-    /* 机器码 + DMI UUID 直接拼接后哈希；两者都定长，不存在歧义。 */
     sha256_ctx ctx;
     uint8_t digest[32];
     char hex[65];
     char raw16[17];
 
     sha256_init(&ctx);
-    sha256_update(&ctx, machine, strlen(machine));
-    sha256_update(&ctx, uuid, strlen(uuid));
+    sha256_update(&ctx, hw, strlen(hw));
     sha256_final(&ctx, digest);
     sha256_hex(digest, hex);
 
@@ -196,26 +206,127 @@ static void device_id(char out[32])
     snprintf(out, 32, "%.4s-%.4s-%.4s-%.4s", raw16, raw16 + 4, raw16 + 8, raw16 + 12);
 }
 
+/* HMAC-SHA256：解锁记录用设备码绑定的密钥签名，手动复制的文件在别的
+ * 设备上过不了校验，也不会因为 ESP 可写就等价于「已解锁」。 */
+static void hmac_sha256(const uint8_t *key, size_t klen,
+                        const char *msg, size_t mlen, char out[65])
+{
+    uint8_t k[64];
+    memset(k, 0, sizeof(k));
+    if (klen > 64) {
+        sha256_ctx c;
+        sha256_init(&c);
+        sha256_update(&c, key, klen);
+        sha256_final(&c, k);
+    } else if (klen) {
+        memcpy(k, key, klen);
+    }
+
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(k[i] ^ 0x36);
+        opad[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+
+    uint8_t inner[32];
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, ipad, sizeof(ipad));
+    sha256_update(&c, msg, mlen);
+    sha256_final(&c, inner);
+
+    uint8_t outer[32];
+    sha256_init(&c);
+    sha256_update(&c, opad, sizeof(opad));
+    sha256_update(&c, inner, sizeof(inner));
+    sha256_final(&c, outer);
+    sha256_hex(outer, out);
+}
+
+static void unlock_mac_key(const char *device, uint8_t key[32])
+{
+    char seed[256];
+    snprintf(seed, sizeof(seed), "%s|%s", UNLOCK_PEPPER, device);
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, seed, strlen(seed));
+    sha256_final(&c, key);
+}
+
+/* 解锁记录的规范化正文：写与校验必须逐字节一致。
+ * 版本串变化即让旧记录失效（升级时会被要求重新解锁）。 */
+static void unlock_record_body(const char *epoch, const char *device,
+                               const char *key_id, const char *user,
+                               const char *salt, const char *hash,
+                               char *out, size_t cap)
+{
+    snprintf(out, cap,
+             "unlocked=1\nepoch=%s\ndevice=%s\nkey_id=%s\nuser=%s\n"
+             "relock_salt=%s\nrelock_hash=%s\n",
+             epoch ? epoch : "", device ? device : "", key_id ? key_id : "",
+             user ? user : "", salt ? salt : "", hash ? hash : "");
+}
+
+static int relock_pwd_valid(const char *pwd)
+{
+    if (!pwd || strlen(pwd) != 6) return 0;
+    for (const char *p = pwd; *p; p++)
+        if (*p < '0' || *p > '9') return 0;
+    return 1;
+}
+
+static void relock_hash(const char *salt, const char *pwd, char out[65])
+{
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s|%s", salt ? salt : "", pwd ? pwd : "");
+    sha256_ctx c;
+    uint8_t d[32];
+    sha256_init(&c);
+    sha256_update(&c, buf, strlen(buf));
+    sha256_final(&c, d);
+    sha256_hex(d, out);
+}
+
+static void random_hex(char *out, size_t nbytes)
+{
+    unsigned char raw[32];
+    if (nbytes > sizeof(raw)) nbytes = sizeof(raw);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    size_t got = 0;
+    if (fd >= 0) {
+        while (got < nbytes) {
+            ssize_t r = read(fd, raw + got, nbytes - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+    }
+    if (got < nbytes) {
+        /* 极端情况下退化到时间，只影响盐的唯一性，不影响校验逻辑 */
+        for (size_t i = got; i < nbytes; i++) raw[i] = (unsigned char)(time(NULL) ^ (i * 131u));
+    }
+    for (size_t i = 0; i < nbytes; i++) sprintf(out + i * 2, "%02x", raw[i]);
+    out[nbytes * 2] = '\0';
+}
+
 /* ---------------- 服务器地址 ---------------- */
 
 static void resolve_server(const char *cli, char *out, size_t cap)
 {
     out[0] = '\0';
+    /* 安全要求：解锁服务器不能被进程环境变量改写（否则任意用户都能把
+     * 校验引导到自己的服务器）。只接受显式 --server（root 命令）与
+     * /etc/properos/unlock.conf 中的固定配置。 */
     if (cli && *cli) {
         setstr(out, cap, cli);
     } else {
-        const char *env = getenv("PROPEROS_UNLOCK_SERVER");
-        if (env && *env) {
-            setstr(out, cap, env);
-        } else {
-            kvlist_t l;
-            if (kv_load(&l, UNLOCK_CONF) == 0) {
-                const char *v = kv_get(&l, "server", NULL);
-                if (v && *v) setstr(out, cap, v);
-                kv_free(&l);
-            }
-            if (!out[0]) setstr(out, cap, DEFAULT_SERVER);
+        kvlist_t l;
+        if (kv_load(&l, UNLOCK_CONF) == 0) {
+            const char *v = kv_get(&l, "server", NULL);
+            if (v && *v) setstr(out, cap, v);
+            kv_free(&l);
         }
+        if (!out[0]) setstr(out, cap, DEFAULT_SERVER);
     }
 
     char *t = trim(out);
@@ -918,6 +1029,8 @@ fail:
     return -1;
 }
 
+/* 只读查看解锁记录；记录必须通过 MAC + 本机设备码校验才算已解锁。
+ * ESP 是可写分区，手工放一个 unlock 文件不能冒充解锁。 */
 static int unlock_state_read(unlock_state_t *st, int *access_ok,
                              char *emsg, size_t ecap)
 {
@@ -927,15 +1040,11 @@ static int unlock_state_read(unlock_state_t *st, int *access_ok,
     if (esp_mount(1, emsg, ecap) < 0) return -1;
     if (access_ok) *access_ok = 1;
 
-    if (!file_exists(ESP_UNLOCK)) {
-        setstr(st->epoch, sizeof(st->epoch), "");
-        return 0;
-    }
+    if (!file_exists(ESP_UNLOCK)) return 0;
 
     kvlist_t l;
     if (kv_load(&l, ESP_UNLOCK) < 0) {
-        /* 文件存在即视为解锁（与 ProLoader 首阶段的 access() 判定一致） */
-        st->unlocked = 1;
+        st->tampered = 1;
         return 0;
     }
 
@@ -944,13 +1053,45 @@ static int unlock_state_read(unlock_state_t *st, int *access_ok,
     setstr(st->device, sizeof(st->device), kv_get(&l, "device", ""));
     setstr(st->key_id, sizeof(st->key_id), kv_get(&l, "key_id", ""));
     setstr(st->user, sizeof(st->user), kv_get(&l, "user", ""));
+    setstr(st->relock_salt, sizeof(st->relock_salt), kv_get(&l, "relock_salt", ""));
+    setstr(st->relock_hash, sizeof(st->relock_hash), kv_get(&l, "relock_hash", ""));
+
+    char rec_mac[80];
+    setstr(rec_mac, sizeof(rec_mac), kv_get(&l, "mac", ""));
     kv_free(&l);
+
+    if (!st->unlocked) return 0;
+
+    char dev[32];
+    device_id(dev);
+    if (strcmp(st->device, dev)) {
+        st->unlocked = 0;
+        st->tampered = 1;
+        return 0;
+    }
+
+    char body[1024];
+    unlock_record_body(st->epoch, st->device, st->key_id, st->user,
+                       st->relock_salt, st->relock_hash, body, sizeof(body));
+    uint8_t key[32];
+    char mac[65];
+    unlock_mac_key(dev, key);
+    hmac_sha256(key, sizeof(key), body, strlen(body), mac);
+
+    if (!rec_mac[0] || strcasecmp(rec_mac, mac)) {
+        st->unlocked = 0;
+        st->tampered = 1;
+    }
     return 0;
 }
 
 static int unlock_save(const char *device, const char *key_id, const char *user,
-                       char *emsg, size_t ecap)
+                       const char *relock_pwd, char *emsg, size_t ecap)
 {
+    if (!relock_pwd_valid(relock_pwd)) {
+        setstr(emsg, ecap, "回锁密码必须是 6 位数字");
+        return -1;
+    }
     if (esp_mount(0, emsg, ecap) < 0) return -1;
 
     char dir[PATH_MAX_LEN];
@@ -962,10 +1103,24 @@ static int unlock_save(const char *device, const char *key_id, const char *user,
     sanitize_value(key_id, kid, sizeof(kid));
     sanitize_value(user, usr, sizeof(usr));
 
-    char content[1024];
-    int n = snprintf(content, sizeof(content),
-                     "unlocked=1\nepoch=%lld\ndevice=%s\nkey_id=%s\nuser=%s\n",
-                     (long long)time(NULL), device, kid, usr);
+    char salt[24];
+    char rh[65];
+    random_hex(salt, 8);
+    relock_hash(salt, relock_pwd, rh);
+
+    char epoch[32];
+    snprintf(epoch, sizeof(epoch), "%lld", (long long)time(NULL));
+
+    char body[1024];
+    unlock_record_body(epoch, device, kid, usr, salt, rh, body, sizeof(body));
+
+    uint8_t key[32];
+    char mac[65];
+    unlock_mac_key(device, key);
+    hmac_sha256(key, sizeof(key), body, strlen(body), mac);
+
+    char content[1200];
+    int n = snprintf(content, sizeof(content), "%smac=%s\n", body, mac);
     if (n < 0 || (size_t)n >= sizeof(content)) {
         setstr(emsg, ecap, "解锁状态内容过长");
         return -1;
@@ -986,6 +1141,37 @@ static int unlock_save(const char *device, const char *key_id, const char *user,
     return -1;
 }
 
+/* 回锁：删除 ESP 上的解锁记录，下次启动 ProLoader 即恢复锁定态。 */
+static int unlock_clear(char *emsg, size_t ecap)
+{
+    if (esp_mount(0, emsg, ecap) < 0) return -1;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (unlink(ESP_UNLOCK) == 0) {
+            int dfd = open(ESP_DIR "/proloader", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) { fsync(dfd); close(dfd); }
+            return 0;
+        }
+        if (errno == ENOENT) return 0;
+        int e = errno;
+        if (attempt == 0 && (e == EROFS || e == EACCES) && esp_remount_rw() == 0)
+            continue;
+        snprintf(emsg, ecap, "删除解锁状态失败：%s", strerror(e));
+        return -1;
+    }
+    setstr(emsg, ecap, "删除解锁状态失败");
+    return -1;
+}
+
+static int relock_verify(const unlock_state_t *st, const char *pwd)
+{
+    if (!st->unlocked || !st->relock_salt[0] || !st->relock_hash[0]) return 0;
+    if (!relock_pwd_valid(pwd)) return 0;
+    char h[65];
+    relock_hash(st->relock_salt, pwd, h);
+    return strcasecmp(h, st->relock_hash) == 0;
+}
+
 static void print_state_block(const unlock_state_t *st, const char *device)
 {
     char tbuf[64];
@@ -993,6 +1179,8 @@ static void print_state_block(const unlock_state_t *st, const char *device)
     fmt_epoch(st->epoch, tbuf, sizeof(tbuf));
     printf("  unlocked : %d\n", st->unlocked ? 1 : 0);
     printf("  device   : %s\n", dev && dev[0] ? dev : "-");
+    if (st->tampered)
+        printf("  warning  : 解锁记录未通过校验（设备码不匹配或已被手工篡改）\n");
     if (st->unlocked) {
         printf("  time     : %s\n", tbuf);
         printf("  user     : %s\n", st->user[0] ? st->user : "-");
@@ -1082,6 +1270,32 @@ static int terminal_unlock(const char *url, const char *server,
             continue;
         }
 
+        /* 回锁密码：解锁时由用户设置，之后 `proloader relock` 必须输入
+         * 同一密码才能回锁，避免设备被他人随意锁回。 */
+        char relock[8] = {0};
+        for (;;) {
+            if (!read_secret("设置 6 位数字回锁密码（回锁时需要）：", relock, sizeof(relock))) {
+                if (g_sig) return 128 + (int)g_sig;
+                printf("\n已取消解锁。\n");
+                return was_unlocked ? 0 : 1;
+            }
+            if (!relock_pwd_valid(relock)) {
+                printf("回锁密码必须是 6 位数字，请重新输入。\n");
+                continue;
+            }
+            char again[8] = {0};
+            if (!read_secret("再次输入回锁密码：", again, sizeof(again))) {
+                if (g_sig) return 128 + (int)g_sig;
+                printf("\n已取消解锁。\n");
+                return was_unlocked ? 0 : 1;
+            }
+            if (strcmp(relock, again)) {
+                printf("两次输入不一致，请重新设置。\n");
+                continue;
+            }
+            break;
+        }
+
         printf("正在连接服务器校验…\n");
         fflush(stdout);
 
@@ -1118,7 +1332,7 @@ static int terminal_unlock(const char *url, const char *server,
             continue;
         }
 
-        if (unlock_save(device, r.key_id, r.user, emsg, sizeof(emsg)) < 0) {
+        if (unlock_save(device, r.key_id, r.user, relock, emsg, sizeof(emsg)) < 0) {
             fprintf(stderr, "proloader: 解锁成功，但写入解锁状态失败：%s\n", emsg);
             return 1;
         }
@@ -1128,7 +1342,47 @@ static int terminal_unlock(const char *url, const char *server,
         if (r.user[0]) printf("  用户     : %s\n", r.user);
         if (r.key_id[0]) printf("  密钥 ID  : %s\n", r.key_id);
         printf("  状态文件 : %s\n", ESP_UNLOCK);
+        printf("  回锁     : 运行 `proloader relock` 并输入刚才设置的 6 位密码即可回锁。\n");
         printf("  提示     : 下次启动 ProLoader 会显示解锁警告，系统安全性由用户自行承担。\n");
+        return 0;
+    }
+}
+
+/* 终端回锁：校验 6 位回锁密码后删除 ESP 解锁记录。 */
+static int terminal_relock(const unlock_state_t *st)
+{
+    if (!st->unlocked) {
+        printf("当前未解锁，无需回锁。\n");
+        return 0;
+    }
+    if (!st->relock_hash[0]) {
+        fprintf(stderr, "该解锁记录没有回锁密码（旧格式），请重新解锁后再试。\n");
+        return 1;
+    }
+
+    for (;;) {
+        if (g_sig) return 128 + (int)g_sig;
+        char pwd[16] = {0};
+        if (!read_secret("请输入 6 位回锁密码（Ctrl-D 取消）：", pwd, sizeof(pwd))) {
+            if (g_sig) return 128 + (int)g_sig;
+            printf("\n已取消回锁。\n");
+            return 0;
+        }
+        if (!relock_pwd_valid(pwd)) {
+            printf("回锁密码必须是 6 位数字。\n");
+            continue;
+        }
+        if (!relock_verify(st, pwd)) {
+            printf("回锁密码错误。\n");
+            continue;
+        }
+
+        char emsg[512] = {0};
+        if (unlock_clear(emsg, sizeof(emsg)) < 0) {
+            fprintf(stderr, "proloader: %s\n", emsg[0] ? emsg : "回锁失败");
+            return 1;
+        }
+        printf("已回锁。重启后 ProLoader 将恢复锁定状态。\n");
         return 0;
     }
 }
@@ -1150,12 +1404,14 @@ typedef struct {
     const char *url;
     const char *server;
     char key[256];
+    char relock[16];            /* 解锁时设置 / 回锁时输入的 6 位密码 */
     char error[512];
     unlock_state_t st;
     int was_unlocked;
     vjob_t job;
     int verify_tried_json;
     int verify_json;
+    int relock_done;            /* 本次成功页是回锁结果而不是解锁结果 */
     int64_t verify_start;
     int64_t success_ms;
     int64_t now;
@@ -1228,7 +1484,9 @@ static void draw_badge(app_t *a, int cx, int cy, int radius, const char *icon)
 
 typedef struct {
     int x0, y0, cw, ch, pad;
-    int title_y, sub_y, dlbl_y, dbox_y, dbox_h, klbl_y, input_y, input_h;
+    int title_y, sub_y, dlbl_y, dbox_y, dbox_h;
+    int klbl_y, input_y, input_h;
+    int plbl_y, pinput_y, pinput_h;
     int msg_y, msg_h, btn_y, btn_h, btn_w, btn_gap, cancel_x, unlock_x;
 } input_layout_t;
 
@@ -1243,8 +1501,9 @@ static void layout_input(app_t *a, input_layout_t *L)
     int btn = sp(a, 26);
     int hint = sp(a, 9) * 2 + sp(a, 2);
 
-    int ch = pad * 2 + title + sp(a, 4) + sub + sp(a, 10) + label + sp(a, 3) + box +
-             sp(a, 10) + label + sp(a, 3) + input + sp(a, 4) + hint + sp(a, 12) + btn;
+    int ch = pad * 2 + title + sp(a, 4) + sub + sp(a, 8) + label + sp(a, 3) + box +
+             sp(a, 8) + label + sp(a, 3) + input +
+             sp(a, 8) + label + sp(a, 3) + input + sp(a, 4) + hint + sp(a, 10) + btn;
     int maxw = a->g.w - sp(a, 32);
     if (maxw < sp(a, 180)) maxw = a->g.w - sp(a, 8);
     int cw = sp(a, 320);
@@ -1265,12 +1524,14 @@ static void layout_input(app_t *a, input_layout_t *L)
 
     int y = y0 + pad;
     L->title_y = y; y += title + sp(a, 4);
-    L->sub_y = y; y += sub + sp(a, 10);
+    L->sub_y = y; y += sub + sp(a, 8);
     L->dlbl_y = y; y += label + sp(a, 3);
-    L->dbox_y = y; L->dbox_h = box; y += box + sp(a, 10);
+    L->dbox_y = y; L->dbox_h = box; y += box + sp(a, 8);
     L->klbl_y = y; y += label + sp(a, 3);
-    L->input_y = y; L->input_h = input; y += input + sp(a, 4);
-    L->msg_y = y; L->msg_h = hint; y += hint + sp(a, 12);
+    L->input_y = y; L->input_h = input; y += input + sp(a, 8);
+    L->plbl_y = y; y += label + sp(a, 3);
+    L->pinput_y = y; L->pinput_h = input; y += input + sp(a, 4);
+    L->msg_y = y; L->msg_h = hint; y += hint + sp(a, 10);
     L->btn_y = y;
     L->btn_h = btn;
     L->btn_gap = sp(a, 10);
@@ -1280,6 +1541,17 @@ static void layout_input(app_t *a, input_layout_t *L)
 }
 
 static void start_verify(app_t *a);
+static void start_relock(app_t *a);
+static void enter_input_page(app_t *a);
+
+/* 回锁密码只接受数字；软键盘/物理键盘输入后统一清洗并截到 6 位。 */
+static void digits_only(char *buf, size_t maxlen)
+{
+    size_t o = 0;
+    for (size_t i = 0; buf[i] && o < maxlen; i++)
+        if (buf[i] >= '0' && buf[i] <= '9') buf[o++] = buf[i];
+    buf[o] = '\0';
+}
 
 static void draw_input_page(app_t *a)
 {
@@ -1302,50 +1574,15 @@ static void draw_input_page(app_t *a)
                        a->device, GC_PRIMARY, sp(a, 13));
 
     gfx_text_px(&a->g, x, L.klbl_y, "解锁密钥", C_TEXT_2, sp(a, 9));
+    ui_input(&a->u, 1, x, L.input_y, inner, L.input_h,
+             a->key, (int)sizeof(a->key), "请输入解锁密钥", 1, "lock");
 
-    /* 输入框：与系统控件同形，但用绿色焦点色 */
-    int ix = x;
-    int iw = inner;
-    int ih = L.input_h;
-    int active = (a->u.focus == 1);
-    gfx_round(&a->g, ix, L.input_y, iw, ih, sp(a, 10), GC_FIELD);
-    if (active) gfx_round_outline(&a->g, ix, L.input_y, iw, ih, sp(a, 10), 2, GC_PRIMARY);
-    else gfx_round_outline(&a->g, ix, L.input_y, iw, ih, sp(a, 10), 1, GC_LINE);
+    gfx_text_px(&a->g, x, L.plbl_y, "六位数回锁密码（回锁时使用）", C_TEXT_2, sp(a, 9));
+    ui_input(&a->u, 2, x, L.pinput_y, inner, L.pinput_h,
+             a->relock, (int)sizeof(a->relock), "000000", 1, "lock");
 
-    int isz = sp(a, 14);
-    gfx_icon(&a->g, "lock", ix + sp(a, 8), L.input_y + (ih - isz) / 2, isz, GC_PRIMARY);
-
-    int tx = ix + sp(a, 28);
-    int px = sp(a, 12);
-    int ty = L.input_y + (ih - px) / 2;
-
-    size_t klen = strlen(a->key);
-    if (klen == 0) {
-        gfx_text_px(&a->g, tx, ty, "请输入解锁密钥", C_TEXT_3, px);
-    } else {
-        char dots[40];
-        size_t n = klen > sizeof(dots) - 1 ? sizeof(dots) - 1 : klen;
-        memset(dots, '*', n);
-        dots[n] = '\0';
-        gfx_text_fit_px(&a->g, tx, ty, iw - (tx - ix) - sp(a, 10), dots, C_TEXT, px);
-    }
-
-    if (active && ((a->now / 500) & 1)) {
-        int cw = sp(a, 2);
-        int cursor_x = tx;
-        if (klen > 0) {
-            char dots[40];
-            size_t n = klen > sizeof(dots) - 1 ? sizeof(dots) - 1 : klen;
-            memset(dots, '*', n);
-            dots[n] = '\0';
-            cursor_x = tx + gfx_text_w_px(dots, px) + sp(a, 1);
-        }
-        int limit = ix + iw - sp(a, 10);
-        if (cursor_x > limit) cursor_x = limit;
-        gfx_fill(&a->g, cursor_x, L.input_y + (ih - px) / 2, cw, px, GC_PRIMARY);
-    }
-
-    const char *msg = a->error[0] ? a->error : "校验通过后会写入本机 ESP 解锁状态。";
+    const char *msg = a->error[0] ? a->error
+                                  : "校验通过后写入本机 ESP；回锁密码用于日后解除解锁。";
     uint32_t mc = a->error[0] ? C_DANGER : C_TEXT_2;
     gfx_set_clip(&a->g, x, L.msg_y, inner, L.msg_h);
     gfx_text_wrap_px(&a->g, x, L.msg_y, inner, msg, mc, sp(a, 9), sp(a, 2));
@@ -1361,14 +1598,19 @@ static void draw_input_page(app_t *a)
         if (a->page != PAGE_INPUT) return;
     }
 
-    /* 软键盘贴在窗口底部；完成键等同回车 */
+    /* 软键盘贴在窗口底部；回锁密码字段强制数字布局，完成键等同回车 */
     int ky = a->g.h - a->kb_h;
     gfx_fill(&a->g, 0, ky, a->g.w, a->kb_h, 0xf7fbf7);
     gfx_fill(&a->g, 0, ky, a->g.w, sp(a, 1), GC_LINE);
+    int pwd_field = (a->u.focus == 2);
+    if (pwd_field) a->u.kb_layout = 1;
+    char *target = pwd_field ? a->relock : a->key;
+    int tcap = pwd_field ? (int)sizeof(a->relock) : (int)sizeof(a->key);
     if (ui_keyboard(&a->u, sp(a, 2), ky + sp(a, 2), a->g.w - sp(a, 4),
-                    a->kb_h - sp(a, 4), a->key, (int)sizeof(a->key))) {
+                    a->kb_h - sp(a, 4), target, tcap)) {
         start_verify(a);
     }
+    digits_only(a->relock, 6);
 }
 
 /* ---------- 已解锁页 ---------- */
@@ -1376,7 +1618,7 @@ static void draw_input_page(app_t *a)
 typedef struct {
     int x0, y0, cw, ch, pad;
     int badge_cy, title_y, rows_y, row_h;
-    int btn_y, btn_h, btn_w, btn_gap, exit_x, re_x;
+    int btn_y, btn_h, btn_w, btn_gap, exit_x, relock_x, re_x;
 } ready_layout_t;
 
 static void layout_ready(app_t *a, ready_layout_t *L)
@@ -1415,10 +1657,11 @@ static void layout_ready(app_t *a, ready_layout_t *L)
     y += row * 4 + sp(a, 14);
     L->btn_y = y;
     L->btn_h = btn;
-    L->btn_gap = sp(a, 10);
-    L->btn_w = (cw - pad * 2 - L->btn_gap) / 2;
+    L->btn_gap = sp(a, 8);
+    L->btn_w = (cw - pad * 2 - L->btn_gap * 2) / 3;
     L->exit_x = L->x0 + pad;
-    L->re_x = L->exit_x + L->btn_w + L->btn_gap;
+    L->relock_x = L->exit_x + L->btn_w + L->btn_gap;
+    L->re_x = L->relock_x + L->btn_w + L->btn_gap;
 }
 
 static void draw_ready_page(app_t *a)
@@ -1469,13 +1712,21 @@ static void draw_ready_page(app_t *a)
         a->exit_code = 0;
         return;
     }
+    if (green_button(a, L.relock_x, L.btn_y, L.btn_w, L.btn_h, "回锁", 0)) {
+        if (a->st.relock_hash[0]) {
+            a->page = PAGE_RELOCK;
+            a->relock[0] = '\0';
+            a->error[0] = '\0';
+            a->u.focus = 2;
+            a->u.kb_layout = 1;
+            a->u.kb_shift = 0;
+        } else {
+            setstr(a->error, sizeof(a->error),
+                   "该解锁记录没有回锁密码，请使用命令行 proloader relock。");
+        }
+    }
     if (green_button(a, L.re_x, L.btn_y, L.btn_w, L.btn_h, "重新解锁", 1)) {
-        a->page = PAGE_INPUT;
-        a->key[0] = '\0';
-        a->error[0] = '\0';
-        a->u.focus = 1;
-        a->u.kb_layout = 0;
-        a->u.kb_shift = 0;
+        enter_input_page(a);
     }
 }
 
@@ -1614,10 +1865,110 @@ static void draw_success_page(app_t *a)
     int inner = L.cw - L.pad * 2;
 
     draw_badge(a, cx, L.badge_cy, sp(a, 24), "check");
-    gfx_text_center_px(&a->g, cx, L.title_y, "解锁成功", GC_PRIMARY, sp(a, 18));
+    gfx_text_center_px(&a->g, cx, L.title_y,
+                       a->relock_done ? "已回锁" : "解锁成功", GC_PRIMARY, sp(a, 18));
     text_center_fit(&a->g, cx, L.msg_y, inner,
-                    "ProLoader 已解锁，系统将保持解锁状态。", C_TEXT_2, sp(a, 10));
+                    a->relock_done ? "解锁记录已删除，重启后恢复锁定状态。"
+                                   : "ProLoader 已解锁，系统将保持解锁状态。",
+                    C_TEXT_2, sp(a, 10));
     gfx_text_center_px(&a->g, cx, L.small_y, "2 秒后自动退出…", C_TEXT_3, sp(a, 9));
+}
+
+/* ---------- 回锁页 ---------- */
+
+typedef struct {
+    int x0, y0, cw, ch, pad;
+    int title_y, sub_y, plbl_y, input_y, input_h;
+    int msg_y, msg_h, btn_y, btn_h, btn_w, btn_gap, cancel_x, ok_x;
+} relock_layout_t;
+
+static void layout_relock(app_t *a, relock_layout_t *L)
+{
+    int pad = sp(a, 12);
+    int title = sp(a, 16);
+    int sub = sp(a, 10);
+    int label = sp(a, 9);
+    int input = sp(a, 26);
+    int btn = sp(a, 26);
+    int hint = sp(a, 9) * 2 + sp(a, 2);
+
+    int ch = pad * 2 + title + sp(a, 4) + sub + sp(a, 10) + label + sp(a, 3) +
+             input + sp(a, 6) + hint + sp(a, 12) + btn;
+    int maxw = a->g.w - sp(a, 32);
+    if (maxw < sp(a, 180)) maxw = a->g.w - sp(a, 8);
+    int cw = sp(a, 300);
+    if (cw > maxw) cw = maxw;
+    if (cw < sp(a, 180)) cw = sp(a, 180);
+    if (cw > maxw) cw = maxw;
+
+    int avail = a->g.h - a->kb_h;
+    int y0 = (avail - ch) / 2;
+    int top = sp(a, 10);
+    if (y0 < top) y0 = top;
+
+    L->x0 = (a->g.w - cw) / 2;
+    L->y0 = y0;
+    L->cw = cw;
+    L->ch = ch;
+    L->pad = pad;
+
+    int y = y0 + pad;
+    L->title_y = y; y += title + sp(a, 4);
+    L->sub_y = y; y += sub + sp(a, 10);
+    L->plbl_y = y; y += label + sp(a, 3);
+    L->input_y = y; L->input_h = input; y += input + sp(a, 6);
+    L->msg_y = y; L->msg_h = hint; y += hint + sp(a, 12);
+    L->btn_y = y;
+    L->btn_h = btn;
+    L->btn_gap = sp(a, 10);
+    L->btn_w = (cw - pad * 2 - L->btn_gap) / 2;
+    L->cancel_x = L->x0 + pad;
+    L->ok_x = L->cancel_x + L->btn_w + L->btn_gap;
+}
+
+static void draw_relock_page(app_t *a)
+{
+    relock_layout_t L;
+    layout_relock(a, &L);
+    card_frame(a, L.x0, L.y0, L.cw, L.ch);
+
+    int x = L.x0 + L.pad;
+    int inner = L.cw - L.pad * 2;
+    int cx = L.x0 + L.cw / 2;
+
+    gfx_text_center_px(&a->g, cx, L.title_y, "ProLoader 回锁", GC_PRIMARY, sp(a, 16));
+    text_center_fit(&a->g, cx, L.sub_y, inner,
+                    "输入解锁时设置的 6 位回锁密码", C_TEXT_2, sp(a, 10));
+
+    gfx_text_px(&a->g, x, L.plbl_y, "回锁密码", C_TEXT_2, sp(a, 9));
+    ui_input(&a->u, 2, x, L.input_y, inner, L.input_h,
+             a->relock, (int)sizeof(a->relock), "000000", 1, "lock");
+
+    const char *msg = a->error[0] ? a->error : "回锁后需重新输入官方密钥才能再次解锁。";
+    uint32_t mc = a->error[0] ? C_DANGER : C_TEXT_2;
+    gfx_set_clip(&a->g, x, L.msg_y, inner, L.msg_h);
+    gfx_text_wrap_px(&a->g, x, L.msg_y, inner, msg, mc, sp(a, 9), sp(a, 2));
+    gfx_reset_clip(&a->g);
+
+    if (green_button(a, L.cancel_x, L.btn_y, L.btn_w, L.btn_h, "取消", 0)) {
+        a->page = PAGE_READY;
+        a->u.focus = -1;
+        return;
+    }
+    if (green_button(a, L.ok_x, L.btn_y, L.btn_w, L.btn_h, "确认回锁", 1)) {
+        start_relock(a);
+        if (a->page != PAGE_RELOCK) return;
+    }
+
+    int ky = a->g.h - a->kb_h;
+    gfx_fill(&a->g, 0, ky, a->g.w, a->kb_h, 0xf7fbf7);
+    gfx_fill(&a->g, 0, ky, a->g.w, sp(a, 1), GC_LINE);
+    a->u.kb_layout = 1;
+    if (ui_keyboard(&a->u, sp(a, 2), ky + sp(a, 2), a->g.w - sp(a, 4),
+                    a->kb_h - sp(a, 4), a->relock, (int)sizeof(a->relock))) {
+        start_relock(a);
+    }
+    digits_only(a->relock, 6);
 }
 
 /* ---------- 页面/输入/主循环 ---------- */
@@ -1626,10 +1977,41 @@ static void enter_input_page(app_t *a)
 {
     a->page = PAGE_INPUT;
     a->key[0] = '\0';
+    a->relock[0] = '\0';
     a->error[0] = '\0';
     a->u.focus = 1;
     a->u.kb_layout = 0;
     a->u.kb_shift = 0;
+}
+
+static void start_relock(app_t *a)
+{
+    if (a->page != PAGE_RELOCK) return;
+    digits_only(a->relock, 6);
+
+    if (!relock_pwd_valid(a->relock)) {
+        setstr(a->error, sizeof(a->error), "回锁密码必须是 6 位数字。");
+        a->u.focus = 2;
+        return;
+    }
+    if (!relock_verify(&a->st, a->relock)) {
+        setstr(a->error, sizeof(a->error), "回锁密码错误。");
+        a->relock[0] = '\0';
+        a->u.focus = 2;
+        return;
+    }
+
+    char emsg[512] = {0};
+    if (unlock_clear(emsg, sizeof(emsg)) < 0) {
+        setstr(a->error, sizeof(a->error), emsg[0] ? emsg : "回锁失败。");
+        return;
+    }
+
+    a->st.unlocked = 0;
+    a->relock_done = 1;
+    a->error[0] = '\0';
+    a->page = PAGE_SUCCESS;
+    a->success_ms = a->now;
 }
 
 static void start_verify(app_t *a)
@@ -1638,6 +2020,11 @@ static void start_verify(app_t *a)
     if (!a->key[0]) {
         setstr(a->error, sizeof(a->error), "请输入解锁密钥。");
         a->u.focus = 1;
+        return;
+    }
+    if (!relock_pwd_valid(a->relock)) {
+        setstr(a->error, sizeof(a->error), "请设置 6 位数字回锁密码。");
+        a->u.focus = 2;
         return;
     }
 
@@ -1687,7 +2074,7 @@ static void gui_poll_job(app_t *a)
 
     if (r.ok) {
         char emsg[512] = {0};
-        if (unlock_save(a->device, r.key_id, r.user, emsg, sizeof(emsg)) < 0) {
+        if (unlock_save(a->device, r.key_id, r.user, a->relock, emsg, sizeof(emsg)) < 0) {
             setstr(a->error, sizeof(a->error), "解锁成功，但写入解锁状态失败：");
             size_t used = strlen(a->error);
             if (used < sizeof(a->error))
@@ -1699,6 +2086,7 @@ static void gui_poll_job(app_t *a)
         a->page = PAGE_SUCCESS;
         a->success_ms = a->now;
         a->was_unlocked = 1;
+        a->relock_done = 0;
         setstr(a->st.device, sizeof(a->st.device), a->device);
         setstr(a->st.key_id, sizeof(a->st.key_id), r.key_id);
         setstr(a->st.user, sizeof(a->st.user), r.user);
@@ -1712,17 +2100,44 @@ static void gui_poll_job(app_t *a)
     }
 }
 
-static void key_backspace(char *buf)
-{
-    size_t len = strlen(buf);
-    if (len == 0) return;
-    size_t i = len - 1;
-    while (i > 0 && ((unsigned char)buf[i] & 0xc0) == 0x80) i--;
-    buf[i] = '\0';
-}
-
 static void handle_physical_key(app_t *a)
 {
+    /* 输入页的字符/退格交给 ui_input（它消费 u->key_pending），这里只
+     * 处理 Esc / 回车 / Tab 这类页面级按键，避免把文本事件提前吞掉。 */
+    if (a->page == PAGE_INPUT || a->page == PAGE_RELOCK) {
+        if (!a->u.key_pending) return;
+        int code = a->u.key_code;
+
+        if (code == KEY_ESC) {
+            a->u.key_pending = 0;
+            if (a->page == PAGE_RELOCK) {
+                a->page = PAGE_READY;
+            } else {
+                a->quit = 1;
+                a->exit_code = 1;
+            }
+            return;
+        }
+        if (code == KEY_TAB) {
+            a->u.key_pending = 0;
+            a->u.focus = (a->u.focus == 2) ? 1 : 2;
+            return;
+        }
+        if (a->page == PAGE_INPUT && (code == KEY_ENTER || code == KEY_KPENTER)) {
+            a->u.key_pending = 0;
+            digits_only(a->relock, 6);
+            start_verify(a);
+            return;
+        }
+        if (a->page == PAGE_RELOCK && (code == KEY_ENTER || code == KEY_KPENTER)) {
+            a->u.key_pending = 0;
+            digits_only(a->relock, 6);
+            start_relock(a);
+            return;
+        }
+        return;
+    }
+
     int code = ui_take_key(&a->u);
     if (!code) return;
 
@@ -1733,26 +2148,6 @@ static void handle_physical_key(app_t *a)
             a->exit_code = 0;
         } else if (code == KEY_ENTER || code == KEY_KPENTER) {
             enter_input_page(a);
-        }
-        break;
-
-    case PAGE_INPUT:
-        if (code == KEY_ESC) {
-            a->quit = 1;
-            a->exit_code = 1;
-        } else if (code == KEY_ENTER || code == KEY_KPENTER) {
-            start_verify(a);
-        } else if (code == KEY_BACKSPACE) {
-            key_backspace(a->key);
-        } else {
-            uint32_t ch = ui_key_ascii(code);
-            if (ch) {
-                size_t len = strlen(a->key);
-                if (len + 1 < sizeof(a->key)) {
-                    a->key[len] = (char)ch;
-                    a->key[len + 1] = '\0';
-                }
-            }
         }
         break;
 
@@ -1784,6 +2179,7 @@ static void draw_app(app_t *a)
     case PAGE_INPUT:   draw_input_page(a);   break;
     case PAGE_VERIFY:  draw_verify_page(a);  break;
     case PAGE_SUCCESS: draw_success_page(a); break;
+    case PAGE_RELOCK: draw_relock_page(a);  break;
     default: break;
     }
 }
@@ -1871,7 +2267,11 @@ static int gui_run(const char *url, const char *server,
     a->st = *st;
     a->was_unlocked = was_unlocked;
     a->page = was_unlocked ? PAGE_READY : PAGE_INPUT;
-    if (a->page == PAGE_INPUT) a->u.focus = 1;
+    if (a->page == PAGE_INPUT) {
+        a->key[0] = '\0';
+        a->relock[0] = '\0';
+        a->u.focus = 1;
+    }
 
     a->now = mono_ms();
     a->exit_code = was_unlocked ? 0 : 1;
@@ -1928,15 +2328,16 @@ static void usage(void)
     printf("用法：proloader [命令] [选项]\n\n");
     printf("命令：\n");
     printf("  (无) / unlock   打开图形解锁窗口；无图形环境时自动改用终端输入\n");
+    printf("  relock          输入解锁时设置的 6 位回锁密码，删除解锁记录\n");
     printf("  status          显示解锁状态（退出码 0=已解锁，1=未解锁）\n");
     printf("  device-id       打印本机设备码\n\n");
     printf("选项：\n");
-    printf("  --server <URL>  覆盖解锁服务器地址（优先于环境变量与配置文件）\n");
+    printf("  --server <URL>  覆盖解锁服务器地址（仅限 root 调试，优先于配置文件）\n");
     printf("  --no-gui        强制终端交互，不尝试打开图形界面\n");
     printf("  --version, -V   显示版本\n");
     printf("  --help, -h      显示本帮助\n\n");
-    printf("服务器优先级：--server > PROPEROS_UNLOCK_SERVER > %s 的 server= > %s\n",
-           UNLOCK_CONF, DEFAULT_SERVER);
+    printf("服务器优先级：--server > %s 的 server= > %s\n", UNLOCK_CONF, DEFAULT_SERVER);
+    printf("环境变量不能改写解锁服务器（防止把校验引导到伪造服务器）。\n");
 }
 
 static void version(void)
@@ -2008,6 +2409,30 @@ static int cmd_unlock(const char *server_arg, int no_gui)
     return terminal_unlock(url, server, &st, was_unlocked);
 }
 
+static int cmd_relock(int no_gui)
+{
+    char emsg[512] = {0};
+    unlock_state_t st;
+    memset(&st, 0, sizeof(st));
+    int rc = unlock_state_read(&st, NULL, emsg, sizeof(emsg));
+    if (rc < 0) {
+        fprintf(stderr, "proloader: 无法读取解锁状态：%s\n", emsg);
+        return 1;
+    }
+    if (!st.unlocked) {
+        printf("当前未解锁，无需回锁。\n");
+        return 0;
+    }
+    if (!no_gui) {
+        char server[512];
+        resolve_server(NULL, server, sizeof(server));
+        int gr = gui_run(NULL, server, &st, 1);
+        if (gr != GUI_NO_DISPLAY) return gr;
+        fprintf(stderr, "proloader: 图形界面不可用，改用终端交互。\n");
+    }
+    return terminal_relock(&st);
+}
+
 int main(int argc, char **argv)
 {
     plog_open("proloader");
@@ -2062,6 +2487,7 @@ int main(int argc, char **argv)
     }
 
     if (!cmd || !strcmp(cmd, "unlock")) return cmd_unlock(server_arg, no_gui);
+    if (!strcmp(cmd, "relock")) return cmd_relock(no_gui);
     if (!strcmp(cmd, "status")) return cmd_status();
     if (!strcmp(cmd, "device-id") || !strcmp(cmd, "device_id")) return cmd_device_id();
 
