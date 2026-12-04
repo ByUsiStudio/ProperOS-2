@@ -98,7 +98,7 @@ for d in $DEBS; do
     fi
 
     if [ "$MODE" = unpack ]; then
-        "$PPKG" install --unpack-only "$target" || RC=1
+        "$PPKG" --unpack-only install "$target" || RC=1
     else
         "$PPKG" install "$target" || RC=1
     fi
