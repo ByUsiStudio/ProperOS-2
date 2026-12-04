@@ -160,6 +160,12 @@ cat > "$ROOT/etc/hosts" <<'EOF'
 EOF
 
 echo "LANG=zh_CN.UTF-8" > "$ROOT/etc/default/locale"
+# 只写 LANG 不生成 locale 时，Qt/KDE 会退回 C locale：中文显示成方框、
+# 排序与字体选择异常。这里显式生成 zh_CN.UTF-8 与 en_US.UTF-8。
+if [ -f "$ROOT/etc/locale.gen" ]; then
+    sed -i -E 's/^# *((zh_CN|en_US)\.UTF-8 UTF-8)/\1/' "$ROOT/etc/locale.gen" || true
+    chroot "$ROOT" locale-gen >/dev/null 2>&1 || warn "locale-gen 失败，中文界面可能显示异常"
+fi
 cat > "$ROOT/etc/fstab" <<'EOF'
 # ProperOS 25.0.0 Mobile
 LABEL=properos-system  /          ext4   defaults,noatime              0 1

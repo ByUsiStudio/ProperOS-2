@@ -28,6 +28,11 @@ HOME_URL="https://www.520world.top"
 EOF
 cp -f "$ROOTFS/etc/properos-release" "$ROOTFS/etc/os-release"
 echo "properos" > "$ROOTFS/etc/hostname"
+echo "LANG=zh_CN.UTF-8" > "$ROOTFS/etc/default/locale"
+if [ -f "$ROOTFS/etc/locale.gen" ]; then
+    sed -i -E 's/^# *((zh_CN|en_US)\.UTF-8 UTF-8)/\1/' "$ROOTFS/etc/locale.gen" || true
+    chroot "$ROOTFS" locale-gen >/dev/null 2>&1 || true
+fi
 
 log "部署安装器"
 install -D -m 0755 "$PROJECT/installer/install.sh" "$ROOTFS/usr/local/sbin/properos-install"
