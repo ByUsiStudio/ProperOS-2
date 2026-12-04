@@ -73,8 +73,26 @@ EOF
 mcopy -i "$WORK/esp.img" "$WORK/proloader.conf" ::/proloader/proloader.conf
 mcopy -i "$WORK/esp.img" "$WORK/slotstate" ::/proloader/slotstate
 if [ "${UNLOCK:-0}" = 1 ]; then
-    printf 'unlocked=1\nepoch=%s\ndevice=TEST-DEVICE\nuser=tester\n' "$(date +%s)" \
-        > "$WORK/unlock"
+    # ProLoader 只认通过「设备码 + HMAC」校验的解锁记录，这里按同样的
+    # 算法生成一份合法记录（QEMU virt 没有硬件序列号，走固定兜底标识）。
+    command -v openssl >/dev/null 2>&1 || die "UNLOCK=1 需要 openssl 计算 HMAC"
+    DEV_HEX=$(printf '%s' 'properos-unknown-hwid' | sha256sum | cut -c1-16 | tr 'a-f' 'A-F')
+    DEV="${DEV_HEX:0:4}-${DEV_HEX:4:4}-${DEV_HEX:8:4}-${DEV_HEX:12:4}"
+    KEY=$(printf '%s|%s' 'properos-unlock-record-v1:9f2c7a41d8b6e053' "$DEV" \
+          | sha256sum | cut -d' ' -f1)
+    {
+        printf 'unlocked=1\n'
+        printf 'epoch=%s\n' "$(date +%s)"
+        printf 'device=%s\n' "$DEV"
+        printf 'key_id=TEST-KEY\n'
+        printf 'user=tester\n'
+        printf 'relock_salt=0011223344556677\n'
+        printf 'relock_hash=%s\n' "$(printf '%s|%s' '0011223344556677' '123456' | sha256sum | cut -d' ' -f1)"
+    } > "$WORK/unlock-body"
+    MAC=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" "$WORK/unlock-body" \
+          | awk -F'= ' '{print $2}')
+    cp "$WORK/unlock-body" "$WORK/unlock"
+    printf 'mac=%s\n' "$MAC" >> "$WORK/unlock"
     mcopy -i "$WORK/esp.img" "$WORK/unlock" ::/proloader/unlock
 fi
 
