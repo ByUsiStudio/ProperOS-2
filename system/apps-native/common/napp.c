@@ -64,10 +64,41 @@ void napp_close(napp_t *a)
     gfx_close(&a->g);
 }
 
+static void napp_refresh(napp_t *a)
+{
+    if (a->g.w <= 0 || a->g.h <= 0) return;
+    a->W = a->g.w;
+    a->H = a->g.h;
+    int base = a->W < a->H ? a->W : a->H;
+    a->dn = (float)base / 360.0f;
+    if (a->dn < 1.5f) a->dn = 1.5f;
+    if (a->dn > 3.2f) a->dn = 3.2f;
+    a->in.w = a->W;
+    a->in.h = a->H;
+}
+
 int napp_events(napp_t *a, in_event_t *ev, int max, int timeout_ms)
 {
     if (a->offscreen) return 0;
-    return input_poll(&a->in, ev, max, timeout_ms);
+
+    /* 合成器可能随时改变窗口尺寸（旋转、分屏、返回桌面再进入），
+     * 每帧同步一次，应用读 a->W/a->H 就能重新布局。 */
+    napp_refresh(a);
+
+    if (gfx_close_requested(&a->g)) a->closed = 1;
+
+    int n = input_poll(&a->in, ev, max, timeout_ms);
+
+    /* 标题栏返回键或合成器关闭请求都表达成 ESC：应用原本就用
+     * ESC 实现「返回上一级 / 首页退出」，无需逐个改状态机。 */
+    if ((a->esc_once || a->closed) && n < max) {
+        memset(&ev[n], 0, sizeof(ev[n]));
+        ev[n].kind = IN_KEY;
+        ev[n].key = 1;      /* KEY_ESC */
+        n++;
+        a->esc_once = 0;
+    }
+    return n;
 }
 
 void napp_flush(napp_t *a) { gfx_flush(&a->g); }
@@ -137,7 +168,16 @@ void napp_shell_escape(const char *in, char *out, size_t n)
 
 void napp_title(napp_t *a, const char *title)
 {
-    gfx_fill(&a->g, 0, 0, a->W, napp_dp(a, 48), 0xFFFFFF);
+    int bh = napp_dp(a, 48);
+    gfx_fill(&a->g, 0, 0, a->W, bh, 0xFFFFFF);
+
+    /* 左上角返回键：KDE 移动桌面没有物理返回键，触屏用户必须有可见入口。
+     * 点击后合成一次 ESC，交给应用自己的页面状态机处理。 */
+    int bw = napp_dp(a, 52);
+    gfx_text_center_px(&a->g, bw / 2, (bh - napp_dp(a, 18)) / 2, "←",
+                       0x17301F, napp_dp(a, 18));
+    if (!a->offscreen && ui_hit(&a->u, 0, 0, bw, bh)) a->esc_once = 1;
+
     gfx_text_px(&a->g, napp_dp(a, 54), napp_dp(a, 12), title, 0x17301F, napp_dp(a, 18));
-    gfx_fill(&a->g, 0, napp_dp(a, 48), a->W, 1, 0xDDEFE4);
+    gfx_fill(&a->g, 0, bh, a->W, 1, 0xDDEFE4);
 }

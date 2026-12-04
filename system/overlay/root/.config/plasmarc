@@ -1,0 +1,4 @@
+[Plasma]
+DefaultShell=org.kde.plasma.phoneshell
+# 使用移动版工作区布局，避免加载桌面版的 folderview/panel 组件
+ShellPackage=org.kde.plasma.phoneshell

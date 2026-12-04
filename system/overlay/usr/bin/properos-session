@@ -18,6 +18,14 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=KDE
 export XDG_SESSION_DESKTOP=KDE
 export DESKTOP_SESSION=plasma
+# KDE 应用/服务依赖这三个变量判断自己是否运行在 Plasma 5 会话里；
+# 缺失时部分控件会走「无桌面」分支，表现为界面元素缺失或尺寸异常。
+export KDE_FULL_SESSION=true
+export KDE_SESSION_VERSION=5
+export KDE_SESSION_UID="$(id -u)"
+# 中文与字体：Qt 需要正确的 locale 才会启用 CJK 字体回退。
+# 只设 LANG，不强制 LC_ALL——locale 缺失时 LC_ALL 会让整个会话报错。
+export LANG="${LANG:-zh_CN.UTF-8}"
 
 # Qt / Plasma Mobile
 export QT_QPA_PLATFORM=wayland

@@ -41,7 +41,7 @@ int main(int argc, char **argv)
     }
 
     int running = 1;
-    while (running && !g_quit) {
+    while (running && !g_quit && !a.closed) {
         in_event_t ev[16];
         int n = napp_events(&a, ev, 16, 16);
         for (int i = 0; i < n; i++) {

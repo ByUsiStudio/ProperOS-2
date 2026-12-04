@@ -1,0 +1,21 @@
+[Compositing]
+# 移动合成器：软件/虚拟 GPU 下保持 OpenGL 后端，避免退回 QPainter（新版已删除）
+Backend=OpenGL
+OpenGLIsUnsafe=false
+# 关闭窗口动画，降低 TCG / 低端 SoC 上的掉帧
+AnimationSpeed=3
+
+[Windows]
+FocusPolicy=ClickToFocus
+AutoRaise=false
+# 移动端不需要双击标题栏最大化；保持单屏铺满
+Placement=Maximizing
+
+[org.kde.kdecoration2]
+# phone shell 自绘窗口边框，KWin 不需要额外装饰
+NoPlugin=true
+BorderSize=None
+
+[Wayland]
+# 让 KWin 启动时直接带起 Maliit 虚拟键盘
+InputMethod=maliit-keyboard

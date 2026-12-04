@@ -1,10 +1,19 @@
 [KDE]
 LookAndFeelPackage=org.kde.plasma.phone
 AnimationDurationFactor=1
+SingleClick=true
 
 [General]
 XftAntialias=true
 XftHintStyle=hintslight
+XftSubPixel=rgb
+# 中文字体与 DPI：没有这些设置时 Qt 在手机 DPI 下会把界面缩得过小/过大
+font=Noto Sans CJK SC,10,-1,5,50,0,0,0,0,0
+menuFont=Noto Sans CJK SC,10,-1,5,50,0,0,0,0,0
+toolBarFont=Noto Sans CJK SC,9,-1,5,50,0,0,0,0,0
+desktopFont=Noto Sans CJK SC,10,-1,5,50,0,0,0,0,0
+smallestReadableFont=Noto Sans CJK SC,8,-1,5,50,0,0,0,0,0
+forceFontDPI=96
 
 [Icons]
 Theme=breeze-dark

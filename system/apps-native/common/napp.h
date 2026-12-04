@@ -18,6 +18,8 @@ typedef struct {
     float dn;          /* 密度：短边 / 360 */
     int offscreen;
     const char *render_path;
+    int closed;          /* 合成器请求关闭窗口（KDE 关闭按钮 / 上滑关闭） */
+    int esc_once;        /* 标题栏返回键：下一轮合成一次 ESC */
 } napp_t;
 
 /* 支持 --render WxH out.bmp；返回 0 成功。title 用于 Wayland 窗口标题 */
