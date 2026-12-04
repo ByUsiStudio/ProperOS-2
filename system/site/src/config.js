@@ -17,20 +17,20 @@ const PRODUCTS = [
   {
     key: 'iso',
     file: 'ProperOS-25.0.0-arm64.iso',
-    size: '769 MB',
-    sha: '6433cfc11726c5d9d089df45f7c90176756def00f5e831b032538ca541b85d66',
+    size: '770.58 MB',
+    sha: '8160cac66d30e52af51492b9a6a7cecc2a10d3ac48a27898189fe3a15214ae04',
   },
   {
     key: 'img',
     file: 'ProperOS-25.0.0-arm64.img',
-    size: '7.3 GB',
-    sha: '5858179f0692dcb5c80a471bb82bc7ebc00f7f3f9d2729c4ce2de1dfd217fcf7',
+    size: '0 KB',
+    sha: '',
   },
   {
     key: 'source',
     file: 'ProperOS-25.0.0-source.zip',
-    size: '3.0 MB',
-    sha: '0fb39e2f8968dcc5cfac83d0a2720fc669caecdb473d065741cd4e215cf317f1',
+    size: '58.09 MB',
+    sha: '',
   },
 ];
 
