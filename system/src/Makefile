@@ -17,6 +17,7 @@ LDFLAGS := -static -lm
 
 BIN := build/$(ARCH)
 COMMON := common/util.c common/sha256.c
+UNLOCK_RECORD := common/unlock_record.c
 INCS   := -Icommon
 
 # 图形与控件层：安装器与桌面共用
@@ -54,7 +55,7 @@ all: $(TARGETS)
 $(BIN):
 	mkdir -p $@
 
-$(BIN)/proloader: proloader/proloader.c $(COMMON) | $(BIN)
+$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
 
 $(BIN)/stboot: stboot/stboot.c $(COMMON) | $(BIN)
