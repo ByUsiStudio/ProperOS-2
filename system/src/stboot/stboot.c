@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include "../common/properos.h"
+#include "../common/sha256.h"
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <linux/reboot.h>
@@ -164,6 +165,117 @@ static void move_mnt(const char *name)
         dbg("move %s skipped: %s", src, strerror(errno));
 }
 
+/* ---------------- 锁定态下的 root 控制台管控 ----------------
+ * ProLoader 已解锁时维持现状；未解锁时必须在 switch_root 前就剥夺
+ * 「边缘控制台直接拿到 root」的路径：
+ *   1. tty1 的 agetty --autologin root
+ *   2. root 的空密码 / 密码登录
+ *   3. 串口控制台通过 securetty 登录 root
+ * 普通管理员账户（installer 强制创建）不受影响。
+ * 解锁启动时恢复 root 原始 shadow 行（首次锁定时已备份）。
+ */
+static void build_locked_root_line(const char *orig, char *out, size_t cap)
+{
+    const char *h = strchr(orig, ':');
+    const char *e = h ? strchr(h + 1, ':') : NULL;
+    if (!h || !e) { snprintf(out, cap, "root:!:"); return; }
+    /* "root:<hash>:rest" -> "root:!:rest" */
+    snprintf(out, cap, "root:!%s", e);
+}
+
+static char *shadow_rewrite_root(const char *data, const char *root_line)
+{
+    size_t n = strlen(data);
+    char *out = xmalloc(n + strlen(root_line) + 64);
+    size_t o = 0;
+    char *copy = xstrdup(data);
+    char *save = NULL;
+    for (char *l = strtok_r(copy, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        const char *use = !strncmp(l, "root:", 5) ? root_line : l;
+        size_t ln = strlen(use);
+        memcpy(out + o, use, ln);
+        o += ln;
+        out[o++] = '\n';
+    }
+    out[o] = '\0';
+    free(copy);
+    return out;
+}
+
+static void apply_lock_policy(int unlocked, const char *root)
+{
+    char path[PATH_MAX_LEN];
+
+    /* 1) tty1 自动登录 */
+    snprintf(path, sizeof(path), "%s/etc/systemd/system/getty@tty1.service.d", root);
+    mkdir_p(path, 0755);
+    snprintf(path, sizeof(path),
+             "%s/etc/systemd/system/getty@tty1.service.d/autologin.conf", root);
+    const char *conf = unlocked
+        ? "[Service]\nExecStart=\n"
+          "ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM\n"
+        : "[Service]\nExecStart=\n"
+          "ExecStart=-/sbin/agetty --noclear %I $TERM\n";
+    write_file(path, conf, strlen(conf));
+
+    /* 2) root 密码：锁定时替换为 !，解锁时恢复备份 */
+    char shadow[PATH_MAX_LEN], backup[PATH_MAX_LEN];
+    snprintf(shadow, sizeof(shadow), "%s/etc/shadow", root);
+    snprintf(backup, sizeof(backup), "%s/etc/.properos-root-shadow", root);
+
+    size_t n = 0;
+    char *data = read_file(shadow, &n);
+    if (data) {
+        if (!unlocked) {
+            if (!file_exists(backup)) {
+                char *line = strstr(data, "root:");
+                if (line) {
+                    size_t len = strcspn(line, "\n");
+                    write_file(backup, line, len);
+                }
+            }
+            char *line = strstr(data, "root:");
+            if (line) {
+                size_t len = strcspn(line, "\n");
+                char orig[PATH_MAX_LEN];
+                if (len >= sizeof(orig)) len = sizeof(orig) - 1;
+                memcpy(orig, line, len);
+                orig[len] = '\0';
+
+                char locked[PATH_MAX_LEN];
+                build_locked_root_line(orig, locked, sizeof(locked));
+                char *out = shadow_rewrite_root(data, locked);
+                write_file(shadow, out, strlen(out));
+                free(out);
+                info("锁定态：已禁用 root 密码登录");
+            }
+        } else if (file_exists(backup)) {
+            char *bak = read_file(backup, NULL);
+            if (bak) {
+                char line[PATH_MAX_LEN];
+                snprintf(line, sizeof(line), "%s", trim(bak));
+                char *out = shadow_rewrite_root(data, line);
+                write_file(shadow, out, strlen(out));
+                free(out);
+                free(bak);
+                unlink(backup);
+                info("解锁态：已恢复 root 账户");
+            }
+        }
+        free(data);
+    }
+
+    /* 3) 串口/控制台 root 登录 */
+    snprintf(path, sizeof(path), "%s/etc/securetty", root);
+    if (unlocked) {
+        static const char tty[] =
+            "console\ntty1\ntty2\ntty3\ntty4\ntty5\ntty6\nttyAMA0\nttyS0\n";
+        write_file(path, tty, sizeof(tty) - 1);
+    } else {
+        write_file(path, "", 0);
+    }
+}
+
 static void write_boot_status(void)
 {
     mkdir_p("/run/properos", 0755);
@@ -254,19 +366,34 @@ int main(int argc, char **argv)
         int ok_var  = seed_dir("var");
         int ok_home = seed_dir("home");
         int ok_root = seed_dir("root");
-        /* 设备标识 */
+        /* 设备标识：由硬件唯一标识确定性生成，重装/换数据分区后仍然一致。
+         * 旧实现用 /dev/urandom，导致 machine-id 每次重建 /data 都变，
+         * 依赖它的设备码与各类本地绑定一起失效。 */
         char mid[PATH_MAX_LEN];
         snprintf(mid, sizeof(mid), "%s/%s/etc/machine-id", g_root, DATA_MNT);
         if (!file_exists(mid)) {
-            FILE *f = fopen("/dev/urandom", "rb");
-            char id[33] = {0};
-            if (f) {
-                unsigned char raw[16];
-                if (fread(raw, 1, sizeof(raw), f) == sizeof(raw))
-                    for (int i = 0; i < 16; i++) sprintf(id + i * 2, "%02x", raw[i]);
-                fclose(f);
+            char hw[256];
+            if (properos_hwid(hw, sizeof(hw)) == 0) {
+                sha256_ctx c;
+                uint8_t d[32];
+                char hex[65];
+                sha256_init(&c);
+                sha256_update(&c, hw, strlen(hw));
+                sha256_final(&c, d);
+                sha256_hex(d, hex);
+                hex[32] = '\0';
+                write_file(mid, hex, 32);
+            } else {
+                FILE *f = fopen("/dev/urandom", "rb");
+                char id[33] = {0};
+                if (f) {
+                    unsigned char raw[16];
+                    if (fread(raw, 1, sizeof(raw), f) == sizeof(raw))
+                        for (int i = 0; i < 16; i++) sprintf(id + i * 2, "%02x", raw[i]);
+                    fclose(f);
+                }
+                if (id[0]) write_file(mid, id, 32);
             }
-            if (id[0]) write_file(mid, id, 32);
         }
         if (ok_etc)  bind_over("etc");
         if (ok_var)  bind_over("var");
@@ -289,13 +416,19 @@ int main(int argc, char **argv)
         mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
     }
 
+    /* ProLoader 只在校验过 ESP 解锁记录后才会设置该环境变量 */
+    const char *unlock_env = getenv("PROPEROS_UNLOCKED");
+    int is_unlocked = unlock_env && !strcmp(unlock_env, "1");
+
+    /* 锁定态下先剥夺 root 控制台入口，再进入真正的系统 */
+    apply_lock_policy(is_unlocked, g_root);
+
     write_boot_status();
 
     /* 把 ProLoader 解锁状态带到运行期（/run 会随 switch_root 进入新根）：
      * sudo 门禁只信任这个由引导链写入、root 拥有的标记。 */
     mkdir_p("/run/properos", 0755);
-    const char *unlocked = getenv("PROPEROS_UNLOCKED");
-    if (unlocked && !strcmp(unlocked, "1")) {
+    if (is_unlocked) {
         if (write_file("/run/properos/unlocked", "1", 1) == 0)
             chmod("/run/properos/unlocked", 0644);
     } else {

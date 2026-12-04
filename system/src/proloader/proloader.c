@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "../common/properos.h"
 #include "../common/sha256.h"
+#include "../common/unlock_record.h"
 #include <sys/sysmacros.h>
 #include <sys/time.h>
 
@@ -376,6 +377,38 @@ static int cmd_status(void)
     return 0;
 }
 
+/* ESP 上的解锁记录必须通过「本机设备码 + HMAC」校验才算数。
+ * 只判断文件存在会让任何能挂载 ESP 的人手写一个文件就解锁 sudo。 */
+static int unlock_record_valid(void)
+{
+    const char *path = ESP_MNT "/proloader/unlock";
+    if (!file_exists(path)) return 0;
+
+    kvlist_t l;
+    if (kv_load(&l, path) < 0) return 0;
+
+    int ok = 0;
+    if (parse_bool(kv_get(&l, "unlocked", "1"), 1)) {
+        char dev[32];
+        proloader_device_id(dev);
+        const char *rd = kv_get(&l, "device", "");
+        if (rd && !strcmp(rd, dev)) {
+            char body[1024];
+            proloader_unlock_body(kv_get(&l, "epoch", ""), rd,
+                                  kv_get(&l, "key_id", ""), kv_get(&l, "user", ""),
+                                  kv_get(&l, "relock_salt", ""),
+                                  kv_get(&l, "relock_hash", ""),
+                                  body, sizeof(body));
+            char mac[65];
+            proloader_unlock_mac(dev, body, mac);
+            const char *rm = kv_get(&l, "mac", "");
+            ok = rm && !strcasecmp(rm, mac);
+        }
+    }
+    kv_free(&l);
+    return ok;
+}
+
 static int boot_main(void)
 {
     banner();
@@ -393,7 +426,10 @@ static int boot_main(void)
     load_config();
 
     /* ProLoader 解锁状态：解锁后必须用红色醒目提示系统不再安全 */
-    int unlocked = access(ESP_MNT "/proloader/unlock", F_OK) == 0;
+    int unlocked = unlock_record_valid();
+    if (!unlocked && file_exists(ESP_MNT "/proloader/unlock")) {
+        warn("解锁记录存在但校验失败（设备码不匹配或已被篡改），按未解锁处理");
+    }
     if (unlocked) {
         printf("\033[1;31m");
         printf("  ############################################################\n");
