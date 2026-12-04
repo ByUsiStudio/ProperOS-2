@@ -2438,8 +2438,11 @@ static int cmd_relock(int no_gui)
     }
     if (!no_gui) {
         char server[512];
+        char url[640];
         resolve_server(NULL, server, sizeof(server));
-        int gr = gui_run(NULL, server, &st, 1);
+        if (build_verify_url(server, url, sizeof(url)) < 0)
+            url[0] = '\0';
+        int gr = gui_run(url[0] ? url : NULL, server, &st, 1);
         if (gr != GUI_NO_DISPLAY) return gr;
         fprintf(stderr, "proloader: 图形界面不可用，改用终端交互。\n");
     }
