@@ -64,7 +64,7 @@ def client_secret() -> str:
 
 
 def redirect_uri() -> str:
-    return _env("CDIFIT_REDIRECT_URI", "https://yunserverapi.properos.cn/api/v1/cdifit/oauth/callback")
+    return _env("CDIFIT_REDIRECT_URI", "https://yunserverapi.520world.top/api/v1/cdifit/oauth/callback")
 
 
 def scope() -> str:
@@ -78,7 +78,7 @@ def _request(method: str, path: str, *, json_body: Any = None,
     data = None
     headers = {
         "Accept": "application/json",
-        "User-Agent": "ProperOS-Yun/1.0 (+https://www.properos.cn)",
+        "User-Agent": "ProperOS-Yun/1.0 (+https://www.520world.top)",
     }
     if token:
         headers["Authorization"] = "Bearer " + token

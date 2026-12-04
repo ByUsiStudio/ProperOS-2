@@ -55,7 +55,7 @@ proloader --version | --help
 --server > PROPEROS_UNLOCK_SERVER > /etc/properos/unlock.conf 的 server= > 默认值
 ```
 
-默认值：`https://yunserverapi.properos.cn`。
+默认值：`https://yunserverapi.520world.top`。
 
 设备码：读取 `/etc/machine-id` 与 `/sys/class/dmi/id/product_uuid`（缺失按空串），
 拼接后做 SHA-256，取前 16 个十六进制字符转大写，按 `4-4-4-4` 分组，

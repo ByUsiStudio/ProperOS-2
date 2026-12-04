@@ -33,7 +33,7 @@ from urllib.parse import urlencode
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(ROOT, "app.py")
-SITE = "https://www.properos.cn"
+SITE = "https://www.520world.top"
 
 sys.path.insert(0, ROOT)
 

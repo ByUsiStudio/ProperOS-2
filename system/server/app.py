@@ -8,7 +8,7 @@ secrets / json / urllib / threading。
   GET  /health                                      健康检查（公开）
   *    /api/v1/...                                   JSON 公共 API
   *    /ht_admin...                                管理后台（唯一入口）
-  其它任何路径                                      302 -> https://www.properos.cn
+  其它任何路径                                      302 -> https://www.520world.top
 
 运行：
   python3 app.py
@@ -43,9 +43,9 @@ import db
 
 SERVICE = "properos-yun"
 VERSION = "1.0.0"
-PUBLIC_SITE = "https://www.properos.cn"
+PUBLIC_SITE = "https://www.520world.top"
 ACCOUNT_URL = os.environ.get(
-    "PROPEROS_ACCOUNT_URL", "https://www.properos.cn/account.html"
+    "PROPEROS_ACCOUNT_URL", "https://www.520world.top/account.html"
 )
 OAUTH_STATES: dict = {}
 OAUTH_STATE_TTL = 600
@@ -541,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/"):
             if method == "OPTIONS":
-                # 官网（www.properos.cn）跨域调用账户 API 的预检
+                # 官网（www.520world.top）跨域调用账户 API 的预检
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Origin",
                                  os.environ.get("PROPEROS_CORS_ORIGIN", "*"))
@@ -1115,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
         body = (
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
             "<title>ProperOS</title></head><body>"
-            '<p>正在前往 <a href="%s">properos.cn</a> …</p>'
+            '<p>正在前往 <a href="%s">520world.top</a> …</p>'
             "</body></html>" % location
         ).encode("utf-8")
         self.send_response(302)

@@ -62,7 +62,7 @@ python3 -m http.server 8848
 
 页面结构：首屏、六项特性、五层架构、六帧安装向导、八个应用截图、三个下载入口、三条上手路径、已知限制。图片为 WebP，总计约 300 KB；字体走系统栈，离线环境不会白屏。
 
-官网新增 `account.html` 账户入口，登录/注册调用 `yunserverapi.properos.cn`；
+官网新增 `account.html` 账户入口，登录/注册调用 `yunserverapi.520world.top`；
 后端再由 `CDIFIT_MODE=proxy` 对接 `docs.cdifit.com` 账户 API。详见
 `docs/13-ProLoader解锁与云端账户.md` 与 `server/README.md`。
 

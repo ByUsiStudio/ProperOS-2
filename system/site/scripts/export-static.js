@@ -35,7 +35,7 @@ function copyDir(from, to) {
   fs.writeFileSync(path.join(OUT, 'index.html'), html);
   copyDir(path.join(ROOT, 'public/assets'), path.join(OUT, 'assets'));
 
-  // 账户入口（对接 yunserverapi.properos.cn）
+  // 账户入口（对接 yunserverapi.520world.top）
   const accountHtml = path.join(ROOT, 'account.html');
   if (fs.existsSync(accountHtml)) {
     fs.copyFileSync(accountHtml, path.join(OUT, 'account.html'));

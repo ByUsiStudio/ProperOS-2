@@ -1,5 +1,5 @@
 /* ProperOS 官网账户入口
- * 对接 yunserverapi.properos.cn；该服务再对接 www.cdifit.cn（Cloudreve v4）账户 API。
+ * 对接 yunserverapi.520world.top；该服务再对接 www.cdifit.cn（Cloudreve v4）账户 API。
  * 纯静态，无构建步骤；API 地址可用 ?api=https://... 或 localStorage 覆盖。
  */
 (function () {
@@ -9,7 +9,7 @@
   const API = (params.get("api") ||
     localStorage.getItem("properos.api") ||
     window.PROPEROS_API_BASE ||
-    "https://yunserverapi.properos.cn").replace(/\/+$/, "");
+    "https://yunserverapi.520world.top").replace(/\/+$/, "");
 
   const $ = (id) => document.getElementById(id);
   const config = { cdifit: false, register_url: "https://www.cdifit.cn" };

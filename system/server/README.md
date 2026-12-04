@@ -7,7 +7,7 @@ ProperOS 的云服务端：账号注册/登录、一次性解锁密钥、应用�
   `secrets` / `json` / `html` / `urllib` / `threading`），无第三方依赖。
 * 监听 `0.0.0.0:9790`，可用环境变量 `HOST` / `PORT` 覆盖。
 * SQLite 数据库默认 `system/server/properos.db`（`PROPEROS_DB`），启动时自动建表。
-* 除 `/ht_admin*`、`/api/*`、`/health` 之外的任何路径都 **302 → https://www.properos.cn**。
+* 除 `/ht_admin*`、`/api/*`、`/health` 之外的任何路径都 **302 → https://www.520world.top**。
 
 ## 目录结构
 
@@ -115,9 +115,9 @@ Cloudreve 的响应固定 HTTP 200，真实错误在 `code` 字段：`40020` 凭
 | `CDIFIT_API_BASE` | 真实服务根地址 | `https://www.cdifit.cn` |
 | `CDIFIT_CLIENT_ID` | Cdifit OAuth 客户端 ID | 空 |
 | `CDIFIT_CLIENT_SECRET` | OAuth 客户端密钥（只放环境变量） | 空 |
-| `CDIFIT_REDIRECT_URI` | OAuth 回调 | `https://yunserverapi.properos.cn/api/v1/cdifit/oauth/callback` |
+| `CDIFIT_REDIRECT_URI` | OAuth 回调 | `https://yunserverapi.520world.top/api/v1/cdifit/oauth/callback` |
 | `CDIFIT_SCOPE` | OAuth scope | `openid profile offline_access Files.Write` |
-| `PROPEROS_ACCOUNT_URL` | 登录成功回跳的官网账户页 | `https://www.properos.cn/account.html` |
+| `PROPEROS_ACCOUNT_URL` | 登录成功回跳的官网账户页 | `https://www.520world.top/account.html` |
 
 ### 登录方式
 
@@ -143,7 +143,7 @@ OAuth 回调带回的 token 存在 `localStorage`，用于后续申请 ProLoader
 
 官网 `account.html` 直接从浏览器调用本服务的 `/api/v1/*`。`/api/*` 的响应带
 `Access-Control-Allow-Origin`（默认 `*`，可用 `PROPEROS_CORS_ORIGIN` 限制为
-`https://www.properos.cn`），并处理 `OPTIONS` 预检。生产环境建议把官网与
+`https://www.520world.top`），并处理 `OPTIONS` 预检。生产环境建议把官网与
 API 放在同一域名下反代，或设置精确的 CORS 源。
 
 ## 公共 API
@@ -268,7 +268,7 @@ curl -sS -X POST http://127.0.0.1:9790/api/v1/unlock/verify \
 ```bash
 # 非后台路径：302 到官网
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://127.0.0.1:9790/
-# 302 https://www.properos.cn
+# 302 https://www.520world.top
 ```
 
 ## 部署到 Linux（systemd）
@@ -289,7 +289,7 @@ sudo journalctl -u properos-yun -n 50 --no-pager   # 首次启动看临时密钥
 数据库与 WAL 文件在 `/var/lib/properos-yun`，备份时用
 `sqlite3 /var/lib/properos-yun/properos.db ".backup /backup/properos.db"`。
 
-## 反向代理（nginx，`yunserverapi.properos.cn`）
+## 反向代理（nginx，`yunserverapi.520world.top`）
 
 ```nginx
 # /etc/nginx/conf.d/properos-yun.conf
@@ -299,7 +299,7 @@ limit_req_zone $binary_remote_addr zone=properos_api:10m rate=30r/s;
 server {
     listen 80;
     listen [::]:80;
-    server_name yunserverapi.properos.cn;
+    server_name yunserverapi.520world.top;
     return 301 https://$host$request_uri;
 }
 
@@ -307,10 +307,10 @@ server {
     listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;
-    server_name yunserverapi.properos.cn;
+    server_name yunserverapi.520world.top;
 
-    ssl_certificate     /etc/letsencrypt/live/yunserverapi.properos.cn/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/yunserverapi.properos.cn/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/yunserverapi.520world.top/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/yunserverapi.520world.top/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
     client_max_body_size 16m;

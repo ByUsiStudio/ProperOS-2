@@ -24,7 +24,7 @@ VERSION_ID="25.0.0"
 PRETTY_NAME="ProperOS 25.0.0 (Kernel $KVER)"
 ID=properos
 ID_LIKE=debian
-HOME_URL="https://www.properos.cn"
+HOME_URL="https://www.520world.top"
 EOF
 cp -f "$ROOTFS/etc/properos-release" "$ROOTFS/etc/os-release"
 echo "properos" > "$ROOTFS/etc/hostname"
