@@ -33,6 +33,9 @@ label{display:block;font-size:.85rem;color:var(--sub);margin:.8rem 0 .35rem}
 input{width:100%;padding:.72rem .8rem;border:1px solid var(--line);border-radius:.65rem;
   background:#fbfffc;font:inherit;color:var(--ink);outline:none}
 input:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(111,207,151,.22)}
+.captcha{display:flex;gap:.6rem;align-items:center}
+.captcha img{height:2.7rem;min-width:6rem;border:1px solid var(--line);border-radius:.55rem;
+  background:#fff;cursor:pointer;object-fit:contain}
 button.primary{width:100%;margin-top:1.1rem;padding:.8rem;border:0;border-radius:.7rem;
   background:linear-gradient(135deg,var(--green),var(--blue));color:#fff;font-weight:600;
   font:inherit;cursor:pointer}
@@ -85,6 +88,13 @@ footer a{color:var(--green);text-decoration:none}
       <label for="password">密码</label>
       <input id="password" name="password" type="password" autocomplete="current-password"
              required placeholder="密码">
+      <div id="captchaRow" class="hidden">
+        <label for="captchaInput">图形验证码</label>
+        <div class="captcha">
+          <input id="captchaInput" autocomplete="off" placeholder="请输入图中字符">
+          <img id="captchaImg" alt="验证码" title="点击刷新">
+        </div>
+      </div>
       <button id="submitBtn" class="primary" type="submit">登录</button>
       <div id="msg" class="msg" role="status"></div>
     </form>

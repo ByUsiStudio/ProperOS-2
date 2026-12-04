@@ -97,11 +97,13 @@ python3 app.py
 
 | 用途 | 请求 |
 |---|---|
-| 密码登录 | `POST /api/v4/session/token`，`{email,password}` |
-| 2FA | `POST /api/v4/session/token/2fa`，`{session,code}` |
-| 刷新令牌 | `PUT /api/v4/session/token/refresh` |
-| 退出 | `DELETE /api/v4/session/token` |
-| 用户信息 | `POST /api/v4/session/oauth/userinfo`，Bearer |
+| 密码登录 | `POST /api/v4/session/token`，`{email,password[,captcha,ticket]}` |
+| 2FA | `POST /api/v4/session/token/2fa`，`{opt,session_id}` |
+| 刷新令牌 | `POST /api/v4/session/token/refresh`，`{refresh_token}` |
+| 退出 | `DELETE /api/v4/session/token`，`{refresh_token}` |
+| 用户信息 | `GET /api/v4/session/oauth/userinfo`，Bearer |
+| 注册 | `POST /api/v4/user`，`{email,password,language[,captcha,ticket]}` |
+| 图形验证码 | `GET /api/v4/site/captcha` → `{image,ticket}` |
 | OAuth 换码 | `POST /api/v4/session/oauth/token`（form） |
 | 授权页 | `GET https://www.cdifit.cn/session/authorize?response_type=code&...` |
 
@@ -122,16 +124,18 @@ Cloudreve 的响应固定 HTTP 200，真实错误在 `code` 字段：`40020` 凭
 ### 登录方式
 
 1. **邮箱密码**：`POST /api/v1/login {"email":"...","password":"..."}`。
-   如果 Cdifit 开启图形验证码（当前站点为 Turnstile），服务端无法替用户过验证，
-   会返回 `400` 并提示改用 Cdifit OAuth；如果开启 2FA，返回 `428` 与
-   `X-2FA-Session`，再用 `/api/v1/cdifit/2fa` 完成。
+   如果 Cdifit 要求图形验证码，会返回 `400 captcha_required`；先调用
+   `GET /api/v1/cdifit/captcha` 拿到 `{image,ticket}`，把用户输入的 `captcha`
+   和 `ticket` 一并提交即可。如果开启 2FA，返回 `428` 与 `X-2FA-Session`，
+   再用 `/api/v1/cdifit/2fa {"session_id":"...","code":"..."}` 完成。
 2. **Cdifit OAuth（推荐）**：
    - `GET /api/v1/cdifit/oauth/start` → `{"authorize_url":"..."}`
    - 浏览器跳到授权页，回调 `/api/v1/cdifit/oauth/callback?code&state`
    - 换取 token、拉取 userinfo、创建镜像用户，最后 302 回
      `PROPEROS_ACCOUNT_URL#cdifit_token=...&username=...`
-3. **注册**：Cloudreve v4 文档没有公开注册 API，因此 `CDIFIT_MODE=proxy` 时
-   `POST /api/v1/register` 返回 `501`，并引导到 `https://www.cdifit.cn` 注册。
+3. **注册**：`POST /api/v1/register {"email":"...","password":"...","captcha":"...","ticket":"..."}`。
+   `CDIFIT_MODE=proxy` 时转调 Cdifit 的 `POST /api/v4/user`；Cdifit 若开启
+   图形验证码或邮件激活，会分别返回 `captcha_required` 或提示账户待激活。
 
 ### 网站
 

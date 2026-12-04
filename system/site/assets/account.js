@@ -58,22 +58,43 @@
     $("tabRegister").classList.toggle("on", mode === "register");
     $("submitBtn").textContent = mode === "login" ? "登录" : "注册并登录";
     $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
+    resetCaptcha();
     msg("");
   }
 
   function applyCdifitMode() {
     if (!config.cdifit) return;
-    $("userLabel").textContent = "账户";
+    $("userLabel").textContent = "邮箱";
+    $("username").placeholder = "name@example.com";
     $("cdifitLogin").classList.remove("hidden");
     $("goRegister").classList.remove("hidden");
     $("password").autocomplete = "current-password";
+  }
+
+  let captchaTicket = "";
+
+  async function showCaptcha() {
+    try {
+      const data = await api("/api/v1/cdifit/captcha");
+      captchaTicket = data.ticket || "";
+      $("captchaImg").src = data.image || "";
+      $("captchaInput").value = "";
+      $("captchaRow").classList.remove("hidden");
+    } catch (e) {
+      msg("获取验证码失败：" + e.message);
+    }
+  }
+
+  function resetCaptcha() {
+    captchaTicket = "";
+    $("captchaInput").value = "";
+    $("captchaRow").classList.add("hidden");
   }
 
   async function loadConfig() {
     try {
       Object.assign(config, await api("/api/v1/config"));
     } catch (_) {
-      /* 后端不可达时保持本地登录表单 */
     }
     applyCdifitMode();
   }
@@ -82,21 +103,30 @@
     ev.preventDefault();
     const account = $("username").value.trim();
     const password = $("password").value;
+    const captcha = $("captchaInput").value.trim();
 
-    if (!account) { msg("请输入用户名或邮箱"); return; }
+    if (!account) { msg(config.cdifit ? "请输入邮箱地址" : "请输入用户名"); return; }
     if (!password) { msg("请输入密码"); return; }
 
     $("submitBtn").disabled = true;
     msg(state.mode === "login" ? "正在登录…" : "正在注册…", true);
     try {
       if (state.mode === "register") {
+        const body = config.cdifit
+          ? { email: account, password, captcha, ticket: captchaTicket }
+          : { username: account, password };
         await api("/api/v1/register", {
           method: "POST",
-          body: JSON.stringify({ username: account, password }),
+          body: JSON.stringify(body),
         });
+        if (config.cdifit) {
+          resetCaptcha();
+          setMode("login");
+          msg("注册成功，正在登录…", true);
+        }
       }
       const payload = config.cdifit
-        ? { email: account, password }
+        ? { email: account, password, captcha, ticket: captchaTicket }
         : { username: account, password };
       const data = await api("/api/v1/login", {
         method: "POST",
@@ -107,9 +137,13 @@
       localStorage.setItem("properos.token", state.token);
       localStorage.setItem("properos.user", state.user);
       $("password").value = "";
+      resetCaptcha();
       showLoggedIn();
     } catch (e) {
-      if (e.status === 428) {
+      if (e.data && e.data.error === "captcha_required") {
+        showCaptcha();
+        msg("请输入图形验证码后重试");
+      } else if (e.status === 428) {
         msg("该 Cdifit 账户启用了两步验证，请先在 Cdifit 完成 2FA 或使用 Cdifit 登录");
       } else {
         msg("操作失败：" + e.message);
@@ -193,6 +227,7 @@
   $("getKey").addEventListener("click", getKey);
   $("logout").addEventListener("click", logout);
   $("cdifitLogin").addEventListener("click", cdifitLogin);
+  $("captchaImg").addEventListener("click", showCaptcha);
   $("goRegister").addEventListener("click", () => {
     location.href = config.register_url || "https://www.cdifit.cn";
   });
