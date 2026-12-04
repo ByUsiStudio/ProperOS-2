@@ -126,7 +126,12 @@
         }
       }
       const payload = config.cdifit
-        ? { email: account, password, captcha, ticket: captchaTicket }
+        ? {
+            email: account,
+            password,
+            captcha: $("captchaInput").value.trim(),
+            ticket: captchaTicket,
+          }
         : { username: account, password };
       const data = await api("/api/v1/login", {
         method: "POST",

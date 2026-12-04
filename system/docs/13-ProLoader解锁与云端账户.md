@@ -97,13 +97,14 @@ sudo: ProLoader is locked.  (locked_rc=1)
 - 接口 `/api/*` 带 CORS（默认 `*`，可用 `PROPEROS_CORS_ORIGIN` 收紧）。
 - 账户对接真实服务 [**https://www.cdifit.cn**](https://www.cdifit.cn)。
   [**docs.cdifit.com**](https://docs.cdifit.com) 只是文档站）：`CDIFIT_MODE=proxy`，支持
-  `POST /api/v4/session/token` 邮箱密码登录、2FA、刷新令牌、
-  `/api/v4/session/oauth/userinfo`，以及 Cdifit OAuth 授权码流程
-  （`/session/authorize` → `/api/v4/session/oauth/token`）。Cloudreve 的
-  `code=40020/203/40026` 等错误会映射成明确的 HTTP 错误；站点开启 Turnstile
-  时服务端无法替用户过验证码，会引导改用 OAuth。
-- Cloudreve v4 没有公开注册 API，`CDIFIT_MODE=proxy` 时注册接口返回 501，
-  引导到 [**https://www.cdifit.cn**](https://www.cdifit.cn) 注册；本地只存镜像用户，不保存第三方密码。
+  `POST /api/v4/session/token` 邮箱密码登录、`POST /api/v4/session/token/2fa` 2FA、
+  `POST /api/v4/session/token/refresh` 刷新令牌、`GET /api/v4/session/oauth/userinfo`，
+  以及 Cdifit OAuth 授权码流程（`/session/authorize` → `/api/v4/session/oauth/token`）。
+  Cloudreve 的 `code=40020/203/40026` 等错误会映射成明确的 HTTP 错误；需要
+  图形验证码时，官网账户页通过 `GET /api/v1/cdifit/captcha` 取图并随请求提交
+  `captcha`/`ticket`。
+- 注册直接调用 Cloudreve v4 的 `POST /api/v4/user`（邮箱 + 密码 + 可选验证码），
+  本地只存镜像用户，不保存第三方密码；若 Cdifit 开启邮件激活，需先完成激活再登录。
   OAuth 客户端 ID/密钥通过 `CDIFIT_CLIENT_ID` / `CDIFIT_CLIENT_SECRET` 提供。
   详见 `system/server/README.md`。
 
