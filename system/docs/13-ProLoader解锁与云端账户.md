@@ -21,8 +21,12 @@ proloader --server https://yunserverapi.properos.fun unlock
 提交后由 `curl` 调用 `POST {server}/api/v1/unlock/verify`（表单
 `device_id` + `key`），成功才写 `/boot/efi/proloader/unlock`。
 
-服务器地址读取顺序：`--server` > `PROPEROS_UNLOCK_SERVER` >
-`/etc/properos/unlock.conf` 的 `server=` > 官方默认。
+服务器地址读取顺序：`--server` > `/etc/properos/unlock.conf` 的 `server=` > 官方默认。
+环境变量不再能改写服务器地址（防止把校验引导到伪造服务器）。
+
+解锁时必须同时设置 **6 位数字回锁密码**：它只以 `sha256(salt|password)`
+形式写入解锁记录。之后运行 `proloader relock`（或图形界面的“回锁”按钮）
+输入同一密码即可删除解锁记录，下次启动恢复锁定态。
 
 ### 1.2 解锁文件与开机红色警告
 
@@ -34,7 +38,14 @@ epoch=1790000000
 device=A1B2-C3D4-E5F6-7890
 key_id=PR-****-****-****-ABCD
 user=alice
+relock_salt=1f3c9a70b2d84e56
+relock_hash=<sha256(salt|password)>
+mac=<HMAC-SHA256(device, 上面各行)>
 ```
+
+`mac` 由设备码派生的密钥计算；ProLoader 首阶段会重新计算并校验，
+设备码不匹配或文件被手工改写时按未解锁处理。ESP 在运行期以只读挂载，
+`proloader unlock/relock` 需要时临时 remount 为可写。
 
 ProLoader 首阶段检测到该文件时：
 

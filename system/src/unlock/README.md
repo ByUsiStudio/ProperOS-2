@@ -22,7 +22,7 @@ gcc -O2 -std=gnu11 -DPROPEROS_WAYLAND \
     proloader_cmd.c \
     ../gfx/gfx.c ../gfx/ui.c ../gfx/input.c ../gfx/wl.c \
     ../gfx/proto/xdg-shell-protocol.c \
-    ../common/util.c ../common/sha256.c \
+    ../common/util.c ../common/sha256.c ../common/unlock_record.c \
     -lm -lwayland-client
 ```
 
@@ -41,10 +41,11 @@ gcc -fsyntax-only -std=gnu11 -DPROPEROS_WAYLAND=0 \
 
 ```text
 proloader                      # 打开图形解锁窗口（无图形环境时自动转终端）
-proloader unlock               # 同上
+proloader unlock               # 同上（解锁时必须设置 6 位数字回锁密码）
+proloader relock               # 输入回锁密码，删除解锁记录
 proloader status               # 打印解锁状态；0=已解锁，1=未解锁
 proloader device-id            # 打印本机设备码
-proloader --server <URL>       # 覆盖解锁服务器
+proloader --server <URL>       # 覆盖解锁服务器（root 调试用）
 proloader --no-gui             # 强制终端交互
 proloader --version | --help
 ```
@@ -52,14 +53,17 @@ proloader --version | --help
 服务器地址优先级：
 
 ```text
---server > PROPEROS_UNLOCK_SERVER > /etc/properos/unlock.conf 的 server= > 默认值
+--server > /etc/properos/unlock.conf 的 server= > 默认值
 ```
+
+环境变量不能改写服务器地址。
 
 默认值：`https://yunserverapi.520world.top`。
 
-设备码：读取 `/etc/machine-id` 与 `/sys/class/dmi/id/product_uuid`（缺失按空串），
-拼接后做 SHA-256，取前 16 个十六进制字符转大写，按 `4-4-4-4` 分组，
-例如 `A1B2-C3D4-E5F6-7890`。
+设备码：按 `SoC/设备树 serial-number > DMI product_uuid > eMMC CID > machine-id`
+的顺序取硬件唯一标识，做 SHA-256 后取前 16 个十六进制字符转大写，按 `4-4-4-4`
+分组，例如 `A1B2-C3D4-E5F6-7890`。优先使用硬件标识是为了让设备码在重启、
+重装、重建数据分区后都保持不变。
 
 ## 校验协议与兼容性
 
@@ -103,7 +107,14 @@ epoch=1764331200
 device=A1B2-C3D4-E5F6-7890
 key_id=...
 user=...
+relock_salt=...
+relock_hash=<sha256(salt|6 位回锁密码)>
+mac=<HMAC-SHA256(device, 上面各行)>
 ```
+
+ESP 在运行期只读挂载；解锁/回锁需要写入时临时 remount rw。
+ProLoader 首阶段会重算 `mac` 并比对设备码，手工创建或复制到其他设备
+的记录不会被当成已解锁。
 
 挂载或写入失败不会静默成功：终端/图形界面都会显示具体错误并返回非 0。
 
@@ -141,10 +152,12 @@ PY
 # 另开终端（测试环境里 /boot/efi 可以是 tmpfs 或目录挂载）
 sudo mkdir -p /boot/efi
 sudo mount -t tmpfs tmpfs /boot/efi        # 容器/测试机常用；真机不要这样做
-printf 'PR-AAAA-BBBB-CCCC-DDDD\n' | \
+printf 'PR-AAAA-BBBB-CCCC-DDDD\n123456\n123456\n' | \
     ./proloader --no-gui --server http://127.0.0.1:9790
 cat /boot/efi/proloader/unlock
 ./proloader status; echo "exit=$?"         # 期望 0
+printf '123456\n' | ./proloader --no-gui relock   # 回锁
+./proloader status; echo "exit=$?"         # 期望 1
 ```
 
 ### 3. 图形界面

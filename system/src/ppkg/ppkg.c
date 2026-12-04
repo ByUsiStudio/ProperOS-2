@@ -17,8 +17,13 @@
 #include "../common/sha256.h"
 
 #define DB_DIR "/var/lib/ppkg/db"
-/* /usr/bin/dpkg 已被 dpkg-shim 接管，真实 dpkg 固定在 dpkg.real */
+/* /usr/bin/dpkg 已被 dpkg-shim 接管，真实 dpkg 固定在 dpkg.real。
+ * 未安装劫持的系统（构建机、旧镜像）仍回退到 /usr/bin/dpkg。 */
 #define DPKG_REAL "/usr/bin/dpkg.real"
+static const char *dpkg_bin(void)
+{
+    return file_exists(DPKG_REAL) ? DPKG_REAL : "/usr/bin/dpkg";
+}
 
 /* -unpack-only：只解包不配置（apt 的 dpkg --unpack 阶段用） */
 static int g_unpack_only;
@@ -243,7 +248,7 @@ static int install_deb(const kvlist_t *info, const char *dir)
     info("%s %s %s", g_unpack_only ? "解包" : "安装", name, ver);
     char *argv[16];
     int n = 0;
-    argv[n++] = (char *)DPKG_REAL;
+    argv[n++] = (char *)dpkg_bin();
     argv[n++] = g_unpack_only ? (char *)"--unpack" : (char *)"-i";
     /* dpkg-shim 把 apt 传来的 --force-* 通过环境变量转交，
      * 保证 conffile 策略（--force-confdef/--force-confold）继续生效。 */
@@ -366,7 +371,7 @@ static int do_remove(const char *name)
         int isdeb = !strcmp(kv_get(&info, "format", "payload"), "deb");
         kv_free(&info);
         if (isdeb) {
-            char *argv[] = { (char *)DPKG_REAL, "--purge", (char *)name, NULL };
+            char *argv[] = { (char *)dpkg_bin(), "--purge", (char *)name, NULL };
             if (run_cmd(argv) != 0) { err("dpkg --purge 失败"); return 1; }
             run_shell(xasprintf("rm -rf '%s'", db));
             printf("已卸载 %s（经 dpkg purge）\n", name);

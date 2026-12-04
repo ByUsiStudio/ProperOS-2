@@ -736,7 +736,7 @@ static int vjob_start(vjob_t *j, const char *url, const char *body, int as_json,
             _exit(127);
         if (pfd[1] > STDERR_FILENO) close(pfd[1]);
 
-        char *argv[20];
+        char *argv[24];
         int n = 0;
         argv[n++] = (char *)"curl";
         argv[n++] = (char *)"-sS";
@@ -744,6 +744,19 @@ static int vjob_start(vjob_t *j, const char *url, const char *body, int as_json,
         argv[n++] = (char *)"8";
         argv[n++] = (char *)"-m";
         argv[n++] = (char *)"20";
+        /* 内置 CA 包优先：设备上若 /etc/ssl/certs 未生成（首启/精简镜像），
+         * 仍能用发行版自带的证书包完成 HTTPS 校验。 */
+        static const char *const ca_candidates[] = {
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/usr/lib/properos/ssl/ca-certificates.crt",
+        };
+        for (size_t i = 0; i < ARRAY_LEN(ca_candidates); i++) {
+            if (file_exists(ca_candidates[i])) {
+                argv[n++] = (char *)"--cacert";
+                argv[n++] = (char *)ca_candidates[i];
+                break;
+            }
+        }
         argv[n++] = (char *)"-X";
         argv[n++] = (char *)"POST";
         argv[n++] = (char *)"-H";
