@@ -525,12 +525,20 @@ static void apply_pending_size(struct wlctx *c)
     if (c->pw == c->w && c->ph == c->h) return;
     if (make_buffer(c, c->pw, c->ph) < 0) return;
 
+    /* 后缓冲必须跟着新尺寸一起扩容，否则 wl_flush 会按 g->size 越界读取 */
+    size_t need = (size_t)c->w * (size_t)c->h;
+    uint32_t *nb = realloc(c->gf->buf, need * sizeof(uint32_t));
+    if (!nb) return;
+    c->gf->buf = nb;
+    memset(nb, 0, need * sizeof(uint32_t));
+
     memset(c->pix, 0, c->pixlen);
     c->gf->w = c->w;
     c->gf->h = c->h;
     c->gf->line = c->w * 4;
     c->gf->size = c->pixlen;
     c->gf->mem = c->pix;
+    gfx_reset_clip(c->gf);
 
     wl_surface_attach(c->surf, c->buf, 0, 0);
     wl_surface_damage(c->surf, 0, 0, c->w, c->h);

@@ -94,7 +94,8 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
 ## 四、ProLoader 安全开关与账户体系
 
 - **ProLoader 解锁**：设备上运行 `proloader unlock`，图形弹窗输入官方注册服务器
-  签发的一次性密钥；解锁后开机日志以红色警告提示系统可能不再安全。
+  签发的一次性密钥，并设置 6 位数字回锁密码；解锁后开机日志以红色警告提示
+  系统可能不再安全。`proloader relock` 输入回锁密码即可恢复锁定。
 - **sudo 门禁**：默认禁止提权；只有引导链确认已解锁才放行 `sudo`。
 - **强制普通账户**：安装器必须创建管理员账户，root 仅保留空密码兜底。
 - **商店签名**：只允许安装 `/etc/properos/keys/store.pub` 对应私钥签名的
