@@ -1,16 +1,21 @@
 #!/bin/sh
-# ProperOS dpkg-shim —— apt 与 dpkg 之间的转换层
+# ProperOS dpkg-shim —— dpkg 安装入口的默认劫持层
 #
-# apt 通过 Dir::Bin::dpkg 调用本脚本。凡是要落地 .deb 的事务，这里先：
+# 安装为 /usr/bin/dpkg（真实 dpkg 通过 dpkg-divert 改名为 /usr/bin/dpkg.real），
+# 同时 apt 的 Dir::Bin::dpkg 也指向本脚本。因此无论是
+#     apt install ./pkg.deb
+#     apt-get install <包名>          （apt 展开后仍调用 dpkg）
+#     dpkg -i pkg.deb / dpkg --unpack pkg.deb
+# 都会先经过这里：
 #   1. 拦截内核与引导链相关包（apt 的 pin 是第一道，这里是第二道）
 #   2. 把每个 .deb 转成 .ppkg 存进 /var/cache/properos/ppkg
-#   3. 交给 ppkg 安装（ppkg 内部再调真正的 dpkg）
+#   3. 交给 ppkg 安装（ppkg 内部再调真正的 dpkg.real）
 # 其余子命令（--configure/--status/--print-avail/--remove …）原样转发。
 #
 # 开发者：ByUsi Studio · 北啊呢
 set -u
 
-REAL=/usr/bin/dpkg
+REAL=/usr/bin/dpkg.real
 PPKG=/usr/bin/ppkg
 DEB2PPKG=/usr/lib/properos/deb2ppkg
 SPOOL=/var/cache/properos/ppkg
@@ -21,22 +26,32 @@ log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null
 }
 
-[ -x "$REAL" ] || { echo "dpkg-shim: 找不到 $REAL" >&2; exit 1; }
+# 旧系统上没有 dpkg.real 时不能回退到 /usr/bin/dpkg（那就是本脚本，会自递归）
+if [ ! -x "$REAL" ]; then
+    if [ "$(readlink -f /usr/bin/dpkg 2>/dev/null)" = "$(readlink -f "$0" 2>/dev/null)" ]; then
+        echo "dpkg-shim: 缺少 /usr/bin/dpkg.real，dpkg 劫持未正确安装" >&2
+        exit 127
+    fi
+    REAL=/usr/bin/dpkg
+fi
 
 MODE=""
 case "${1:-}" in
-    --unpack)   MODE=unpack;   shift ;;
-    -i|--install) MODE=install; shift ;;
-    *) exec "$REAL" "$@" ;;
+    --unpack)       MODE=unpack;   shift ;;
+    -i|--install)   MODE=install;  shift ;;
+    --*-triggers*)  exec "$REAL" "$@" ;;
+    *)              exec "$REAL" "$@" ;;
 esac
 
 DEBS=""
 FLAGS=""
 for a in "$@"; do
     case "$a" in
-        *.deb)  DEBS="$DEBS $a" ;;
-        --*)    FLAGS="$FLAGS $a" ;;
-        *)      : ;;
+        *.deb)      DEBS="$DEBS $a" ;;
+        --force-*|--no-force-*|--triggers|--no-triggers) FLAGS="$FLAGS $a" ;;
+        --*)        : ;;
+        -*)         : ;;
+        *)          : ;;
     esac
 done
 
@@ -63,6 +78,10 @@ done
 
 # ---- 第二道：转换 + 安装 ----
 mkdir -p "$SPOOL"
+# 把 apt 传下来的 --force-* 原样交给 ppkg → 真实 dpkg，保证 conffile 策略不变
+PROPEROS_DPKG_FLAGS=$(printf '%s\n' $FLAGS)
+export PROPEROS_DPKG_FLAGS
+
 RC=0
 for d in $DEBS; do
     pkg=$(dpkg-deb -f "$d" Package 2>/dev/null)
