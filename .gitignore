@@ -25,4 +25,5 @@ system/delivery/
 
 # 其他
 *.db
-.workbuddy/
+/.workbuddy/
+/.build/acc*
