@@ -39,7 +39,10 @@ fi
 
 log "叠加 ProperOS Mobile 配置"
 ./scripts/config \
-    --disable MODULES --disable MODULE_SIG --disable DEBUG_INFO --disable DEBUG_INFO_DWARF5 \
+    --disable MODULES --disable MODULE_SIG \
+    --disable DEBUG_INFO --disable DEBUG_INFO_REDUCED \
+    --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+    --disable DEBUG_INFO_DWARF4 --disable DEBUG_INFO_DWARF5 \
     --enable DEBUG_INFO_NONE \
     --enable NAMESPACES --enable UTS_NS --enable IPC_NS --enable PID_NS --enable NET_NS --enable USER_NS \
     --enable CGROUPS --enable CGROUP_PIDS --enable CGROUP_FREEZER --enable CGROUP_BPF --enable CGROUP_SCHED \

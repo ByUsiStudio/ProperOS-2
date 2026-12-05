@@ -5,6 +5,9 @@
 # 驱动问题）就回落到 framebuffer 版 properos-shell，保证设备永远有可用界面。
 #
 # 开发者：ByUsi Studio · 北啊呢
+# 邮箱：support@byusistudio.fun
+# 邮箱：properos@byusistudio.fun
+# ByUsi Studio 官网：https://www.byusistudio.fun
 
 # 没有 DRM 设备就没有 Wayland 可谈，直接交给 framebuffer 桌面
 if [ ! -e /dev/dri/card0 ]; then
@@ -37,20 +40,15 @@ export PLASMA_DEFAULT_SHELL=org.kde.plasma.phoneshell
 export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-1}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
 
-# 软件渲染：虚拟 GPU 只提供 dumb buffer，没有 virgl，用 Mesa 的 kms_swrast
-# （GBM 上的软件 OpenGL）。这里不能设 LIBGL_ALWAYS_SOFTWARE：KWin 用
-# EGL_PLATFORM_GBM 显式指定设备，Mesa 会以
-# "Not allowed to force software rendering when API explicitly selects a hardware device"
-# 拒绝初始化，合成器拿不到后端，画面就是全黑。
-if [ -r /sys/class/drm/card0/device/vendor ]; then
-    vendor=$(cat /sys/class/drm/card0/device/vendor 2>/dev/null)
-    case "$vendor" in
-        0x1af4|0x1234|0x1b36)   # virtio-gpu / bochs / qxl
-            unset LIBGL_ALWAYS_SOFTWARE
-            export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-kms_swrast}"
-            ;;
-    esac
-fi
+# 软件渲染：虚拟 GPU 只提供 dumb buffer（没有 virgl），Mesa 的 GBM 后端找不到
+# 硬件驱动时会自己退回 kms_swrast，所以这里**不要**设 MESA_LOADER_DRIVER_OVERRIDE。
+# 那是全进程环境变量，会把每个 Wayland 客户端也按 GBM/KMS 打开：plasmashell
+# 于是在一个已被 KWin 持有 DRM master 的设备上申请 dumb buffer，
+# 得到 EPERM（"KMS: DRM_IOCTL_MODE_CREATE_DUMB failed: 权限不够"）→ 段错误 →
+# KCrash 崩溃重启循环，屏幕永远是黑的。
+# 同理不能设 LIBGL_ALWAYS_SOFTWARE：KWin 用 EGL_PLATFORM_GBM 显式指定设备，
+# Mesa 会以 "Not allowed to force software rendering ..." 拒绝初始化。
+unset MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE
 # Plasma 5.26 起 KWin 删除了 QPainter 合成后端。不要设 KWIN_COMPOSE=Q：
 # 旧版本上它表示「用 QPainter」，新版本上等于要求一个不存在的后端，
 # 表现是 KWin 进程活着、DRM 输出也连着，但屏幕永远黑色。
@@ -77,26 +75,96 @@ if ! grep -qs "org.kde.plasma.phoneshell" "$HOME_DIR/.config/plasmashellrc"; the
         > "$HOME_DIR/.config/plasmashellrc"
 fi
 
+# ---- 显示点亮的看门狗 ----
+# KWin 起来不等于有画面。它接管 VT 时会把 tty 切到 KD_GRAPHICS，fbcon 随即
+# 把 framebuffer 断电：/sys/class/drm/<conn>/dpms 变成 Off，/sys/class/graphics/fb0/blank
+# 变成 4。走原子模式设置时 KWin 会在同一次 commit 里把 connector 点亮；但它在
+# 虚拟机的 virtio-gpu / qxl / bochs 上会主动退回 legacy 路径
+# （"Atomic Mode Setting disabled ... cursor offset issues in virtual machines"），
+# 那条路径只设模式、不碰 DPMS —— 屏幕就一直关着，用户看到的就是黑屏。
+# 这里在等待期间反复补一次点亮，无害且幂等。
+drm_power_on() {
+    for d in /sys/class/drm/card*-*; do
+        [ -e "$d/status" ] || continue
+        [ "$(cat "$d/status" 2>/dev/null)" = connected ] || continue
+        [ -w "$d/dpms" ] || continue
+        if [ "$(cat "$d/dpms" 2>/dev/null)" != "On" ]; then
+            echo on > "$d/dpms" 2>/dev/null || true
+        fi
+    done
+}
+
+# 任一已连接的输出处于 DPMS On 就算点亮
+drm_is_on() {
+    for d in /sys/class/drm/card*-*; do
+        [ -e "$d/status" ] || continue
+        [ "$(cat "$d/status" 2>/dev/null)" = connected ] || continue
+        [ -e "$d/dpms" ] || return 0
+        [ "$(cat "$d/dpms" 2>/dev/null)" = "On" ] && return 0
+    done
+    return 1
+}
+
+# KWin / plasmashell 会逃出本单元的 cgroup（PAMName=login 让 pam_systemd 把它们
+# 放进 logind session），systemd 收不到它们，只能按名字收尸。不清干净的话残留
+# 进程还占着 DRM master 和 VT，兜底桌面拿不到显示。
+fallback() {
+    echo "properos-session: $1，回落到 framebuffer 桌面" >&2
+    kill "$SPID" 2>/dev/null || true
+    pkill -x plasmashell 2>/dev/null || true
+    pkill -x kwin_wayland 2>/dev/null || true
+    pkill -x startplasma-wayland 2>/dev/null || true
+    sleep 1
+    # fbcon 只在前台 VT 上重绘；切到空闲 VT，避免被控制台输出一帧帧盖掉
+    chvt 7 2>/dev/null || true
+    exec /usr/bin/properos-shell
+}
+
 # 注意：不传 --exit-with-session=<script>，Plasma 5.27 里那个脚本路径是 Plasma 6
 # 的布局（Debian 包中不存在），传了会让会话一启动就退出。
 /usr/bin/startplasma-wayland --xwayland $LOCK --inputmethod maliit-keyboard &
 SPID=$!
 
-# 兜底：KWin 在 TCG 软件渲染下可能要 60-90 秒才建好输出，
-# 给足 150 秒；期间把 startplasma 的输出留在日志里便于诊断。
+# 纯软件渲染（llvmpipe / TCG 模拟）下 KWin 初始化可能要 2-3 分钟，
+# 真机上通常 1-10 秒。PROPEROS_PLASMA_TIMEOUT 可覆盖。
+READY_TIMEOUT="${PROPEROS_PLASMA_TIMEOUT:-240}"
+KOK=0
 i=0
-while [ $i -lt 150 ]; do
+while [ "$i" -lt "$READY_TIMEOUT" ]; do
     sleep 1
     i=$((i + 1))
     kill -0 "$SPID" 2>/dev/null || break
-    pgrep -x kwin_wayland >/dev/null 2>&1 && break
+    if pgrep -x kwin_wayland >/dev/null 2>&1; then
+        KOK=1
+        break
+    fi
 done
 
-if ! pgrep -x kwin_wayland >/dev/null 2>&1; then
-    kill "$SPID" 2>/dev/null
+[ "$KOK" = "1" ] || fallback "Plasma 未能在 ${READY_TIMEOUT} 秒内启动 KWin"
+
+# KWin 已起来，再给它一点时间完成首次 modeset，并确保输出是亮的
+i=0
+while [ "$i" -lt 60 ]; do
+    drm_power_on
+    drm_is_on && break
     sleep 1
-    echo "properos-session: Plasma 未能在 150 秒内启动 KWin，回落到 framebuffer 桌面" >&2
-    exec /usr/bin/properos-shell
+    i=$((i + 1))
+done
+echo "properos-session: 显示就绪（dpms=$(cat /sys/class/drm/card0-*/dpms 2>/dev/null | tr '\n' ' ')" >&2
+
+# 兜底：KWin 活着但 plasmashell 迟迟不出现（QML 加载失败等），
+# 会话里只剩一个黑底。给它最后一次机会，超时就换 framebuffer 桌面。
+i=0
+while [ "$i" -lt 120 ]; do
+    pgrep -x plasmashell >/dev/null 2>&1 && break
+    kill -0 "$SPID" 2>/dev/null || break
+    sleep 1
+    i=$((i + 1))
+    drm_power_on
+done
+
+if ! pgrep -x plasmashell >/dev/null 2>&1; then
+    fallback "plasmashell 未能在 120 秒内出现"
 fi
 
 wait "$SPID"
