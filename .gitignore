@@ -22,3 +22,8 @@ iso-auto/
 *.tar.zst
 *.zip
 system/delivery/
+
+# 其他
+*.db
+*.log
+.workbuddy/

@@ -12,7 +12,7 @@ PKGS="systemd,systemd-sysv,systemd-timesyncd,udev,dbus,sudo,ca-certificates,ipro
 openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,fuse-overlayfs,netavark,aardvark-dns,\
 nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,grub2-common,\
 console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail,\
-libwayland-dev"
+libwayland-dev,libc6-dev,linux-libc-dev"
 
 if [ ! -f "$ROOT/etc/debian_version" ]; then
     log "debootstrap arm64 → $ROOT"

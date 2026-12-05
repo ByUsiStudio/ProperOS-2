@@ -111,6 +111,7 @@ apps:
 	python3 ../tools/ppkg-app.py bundle ../apps ../build/apps/properos-apps-25.0.0.ppkg
 
 install: all apps
+	install -d $(DESTDIR)/var/cache/properos/ppkg $(DESTDIR)/var/log/properos
 	install -Dm644 ../build/apps/properos-apps-25.0.0.ppkg $(DESTDIR)/var/cache/properos/ppkg/
 	rm -rf ../build/apps-unpack && mkdir -p ../build/apps-unpack
 	tar -xzf ../build/apps/properos-apps-25.0.0.ppkg -C ../build/apps-unpack payload
@@ -129,7 +130,6 @@ install: all apps
 	install -Dm755 ../tools/mok-enroll.sh    $(DESTDIR)/usr/sbin/properos-mok-enroll
 	install -Dm755 ppkg/deb2ppkg.sh          $(DESTDIR)/usr/lib/properos/deb2ppkg
 	install -Dm755 ppkg/dpkg-shim.sh         $(DESTDIR)/usr/lib/properos/dpkg-shim
-	install -d $(DESTDIR)/var/cache/properos/ppkg $(DESTDIR)/var/log/properos
 
 # 解析器/哈希回归测试（需要宿主机 gcc；ASan 默认开启，SAN=0 关闭）
 test:

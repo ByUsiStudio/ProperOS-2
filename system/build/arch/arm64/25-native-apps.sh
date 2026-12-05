@@ -3,7 +3,7 @@
 # 每个 apps-native/<名字>/manifest.json 声明 runtime=native + binary=bin/<名字>。
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$HERE/../00-env.sh"
+source "$HERE/../../00-env.sh"
 
 ARCH="${ARCH:-arm64}"
 SRC="$PROJECT/src"
