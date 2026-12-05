@@ -49,19 +49,21 @@ import { features } from '../data/content';
               <li v-for="tick in feature.ticks" :key="tick"><RichText :text="tick" /></li>
             </ul>
 
-            <div v-if="feature.terminal" class="mini-term">
-              <div class="mini-term-head">
-                <span class="mono">root@properos</span>
-                <span class="term-lights" aria-hidden="true"><i></i><i></i><i></i></span>
-              </div>
-              <div
-                v-for="(line, index) in feature.terminal"
-                :key="index"
-                class="term-line"
-                :class="line.type"
-              >
-                <span v-if="line.type === 'prompt'" class="prompt">root@properos:~#</span>
-                <span>{{ line.text }}</span>
+            <div v-if="feature.terminal" class="mini-term-wrap">
+              <div class="mini-term">
+                <div class="mini-term-head">
+                  <span class="mono">root@properos</span>
+                  <span class="term-lights" aria-hidden="true"><i></i><i></i><i></i></span>
+                </div>
+                <div
+                  v-for="(line, index) in feature.terminal"
+                  :key="index"
+                  class="term-line"
+                  :class="line.type"
+                >
+                  <span v-if="line.type === 'prompt'" class="prompt">root@properos:~#</span>
+                  <span>{{ line.text }}</span>
+                </div>
               </div>
             </div>
           </template>

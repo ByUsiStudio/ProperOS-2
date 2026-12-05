@@ -53,8 +53,22 @@ function devApi() {
   };
 }
 
+/** 静态托管时把 404 回退到 SPA 入口（GitHub Pages / 对象存储常见做法）。 */
+function spaFallback() {
+  return {
+    name: 'properos-spa-fallback',
+    apply: 'build',
+    closeBundle() {
+      const index = path.join(ROOT, 'dist-site/index.html');
+      if (fs.existsSync(index)) {
+        fs.copyFileSync(index, path.join(ROOT, 'dist-site/404.html'));
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [vue(), devApi()],
+  plugins: [vue(), devApi(), spaFallback()],
   resolve: {
     alias: { '@': path.resolve(ROOT, 'src') },
   },

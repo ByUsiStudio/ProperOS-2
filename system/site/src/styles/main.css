@@ -995,14 +995,9 @@ button {
   margin-top: 14px;
 }
 
-.mini-term {
+.mini-term-wrap {
   margin-top: auto;
   padding-top: 22px;
-}
-
-.mini-term > .mini-term-head,
-.mini-term {
-  font-family: var(--mono);
 }
 
 .mini-term {
@@ -1010,6 +1005,7 @@ button {
   border-radius: 14px;
   background: #0d1511;
   overflow: hidden;
+  font-family: var(--mono);
   font-size: .7rem;
   line-height: 1.85;
   color: #8fa697;
