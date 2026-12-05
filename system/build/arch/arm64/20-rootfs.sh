@@ -53,7 +53,8 @@ if [ ! -x "$ROOT/usr/bin/startplasmamobile" ]; then
             xwayland fonts-noto-cjk fonts-noto-color-emoji fontconfig \
             network-manager dbus-x11 pipewire wireplumber \
             qtwayland5 qml-module-qtquick-controls2 kde-config-mobile-networking \
-            kscreen plasma-mobile-tweaks
+            kscreen plasma-mobile-tweaks \
+            dolphin kate konqueror konsole
     ' >>"$WORK/plasma-arm64.log" 2>&1 || warn "Plasma Mobile 安装失败，见 $WORK/plasma-arm64.log"
 fi
 
