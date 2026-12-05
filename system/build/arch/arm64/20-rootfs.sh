@@ -68,6 +68,9 @@ log "安装 ProperOS 组件"
 # 上一版生成的 .desktop 全部清掉，避免两套格式并存导致桌面出现重复图标。
 rm -rf "$ROOT/usr/share/properos/apps"
 rm -f "$ROOT"/usr/share/applications/properos-*.desktop
+# 组件源码与工具脚本统一成 LF：dpkg-shim / deb2ppkg / 各 .desktop 会原样装进
+# 目标系统，CRLF 会让它们首行解析失败或带出尾随 \r。
+lf_fix "$REPO/src" "$REPO/tools"
 make -C "$REPO/src" ARCH=arm64 -s -j"$JOBS"
 make -C "$REPO/src" ARCH=arm64 install DESTDIR="$ROOT"
 
@@ -143,6 +146,13 @@ chmod 0755 "$ROOT/usr/lib/properos/firstboot" "$ROOT/usr/lib/properos/proloader"
 install -Dm755 "$REPO/installer/install.sh" "$ROOT/usr/local/sbin/properos-install"
 install -Dm755 "$REPO/installer/tty-console.sh" "$ROOT/usr/local/sbin/properos-tty-console"
 install -Dm644 "$REPO/installer/proloader.conf" "$ROOT/etc/properos/proloader.conf" 2>/dev/null || true
+
+# Windows 工作区（core.autocrlf=true）里的脚本是 CRLF：装进系统后
+# #!/bin/sh\r 首行解析失败，properos-session 直接退出 → 开机黑屏；
+# systemd 单元带尾 \r 也会告警。这里统一清洗成 LF。
+log "归一化脚本换行（CRLF → LF）"
+lf_fix "$ROOT/etc" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$ROOT/usr/lib/properos" \
+       "$ROOT/usr/lib/systemd/system" "$ROOT/usr/local/sbin"
 
 log "安装内核与 initramfs"
 install -Dm644 "$DIST/kernel/Image-properos-25.0.0" "$ROOT/boot/Image-properos-25.0.0"

@@ -16,6 +16,11 @@ if [ ! -f "$SRC/Makefile" ]; then
 fi
 
 cd "$SRC"
+# 内核源码树同样可能是 CRLF 检出（Windows core.autocrlf=true）：
+# Makefile 带 \r 会直接 "missing separator"，宏里的续行符 \ + \r 也会失效。
+log "归一化内核源码换行（CRLF → LF）"
+lf_fix "$SRC"
+
 log "生成 arm64 基线配置"
 make -s defconfig
 
@@ -31,6 +36,7 @@ log "叠加 ProperOS Mobile 配置"
     --enable EFI --enable EFI_STUB --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_MMIO \
     --enable VIRTIO_BLK --enable VIRTIO_NET --enable VIRTIO_CONSOLE --enable VIRTIO_GPU \
     --enable DRM --enable DRM_SIMPLEDRM --enable FB --enable FRAMEBUFFER_CONSOLE --enable VT \
+    --enable SYSFB --enable SYSFB_SIMPLEFB --disable FB_EFI \
     --enable SERIAL_AMBA_PL011 --enable SERIAL_AMBA_PL011_CONSOLE \
     --enable INPUT_EVDEV --enable INPUT_TOUCHSCREEN \
     --enable TOUCHSCREEN_EDT_FT5X06 --enable TOUCHSCREEN_GOODIX --enable TOUCHSCREEN_ATMEL_MXT \
@@ -70,13 +76,22 @@ log "关键配置校验"
 FAIL=0
 for k in CONFIG_OVERLAY_FS CONFIG_EROFS_FS CONFIG_USER_NS CONFIG_CGROUPS CONFIG_VETH \
          CONFIG_NF_TABLES CONFIG_IP_NF_NAT CONFIG_NETFILTER_ADVANCED CONFIG_BPF_SYSCALL \
-         CONFIG_DRM_SIMPLEDRM CONFIG_EFI_STUB CONFIG_VIRTIO_BLK CONFIG_F2FS_FS; do
+         CONFIG_DRM_SIMPLEDRM CONFIG_SYSFB_SIMPLEFB CONFIG_EFI_STUB CONFIG_VIRTIO_BLK CONFIG_F2FS_FS; do
     if grep -q "^$k=y" .config; then
         printf '  %-34s y\n' "$k"
     else
         printf '  %-34s MISSING\n' "$k"; FAIL=1
     fi
 done
+# efifb 是 x86 的 legacy 驱动。arm64 上它和 simpledrm 抢同一块 EFI 帧缓冲，
+# 抢不到就打印 "efifb: cannot acquire aperture / probe failed with error -16"。
+# 固件的 GOP 帧缓冲交给 simpledrm 接管即可（会作为 card0/fb0 提供控制台，
+# 真正的显示驱动如 virtio-gpu 起来后会自动顶替它）。
+if grep -q "^CONFIG_FB_EFI=y" .config; then
+    printf '  %-34s y（应为 n，会与 simpledrm 抢 aperture）\n' "CONFIG_FB_EFI"; FAIL=1
+else
+    printf '  %-34s n\n' "CONFIG_FB_EFI"
+fi
 [ "$FAIL" -eq 0 ] || die "内核配置缺项，终止构建"
 
 log "编译 Image（-j$JOBS）"

@@ -48,3 +48,24 @@ require() {
         command -v "$t" >/dev/null 2>&1 || die "缺少工具: $t"
     done
 }
+
+# 把目录下所有脚本/配置的 CRLF 换行改成 LF。
+# 在 Windows 工作区构建时（core.autocrlf=true）源文件是 CRLF，直接装进镜像会：
+#   - 让 #!/bin/busybox sh 变成 "sh\r" → live init 报 applet not found → 内核 panic
+#   - 让 #!/bin/sh 脚本首行解析失败 → 图形会话/服务起不来（黑屏）
+#   - 让 systemd 单元、fstab、os-release 带尾 \r，解析异常
+# 所以拷贝进 rootfs/initramfs 之后统一清洗一遍，与宿主机换行设置解耦。
+lf_fix() {
+    [ $# -gt 0 ] || return 0
+    local f
+    # 一次性找出含 CR 的文本文件再批量清洗：grep -I 跳过二进制，
+    # 避免把 busybox / ELF 里的 0x0d 字节当成换行改坏。
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            *.png|*.jpg|*.jpeg|*.gif|*.ico|*.gz|*.xz|*.zst|*.zip|*.iso|*.img|\
+            *.qcow2|*.ppkg|*.jspk|*.deb|*.efi|*.fd|*.o|*.a|*.so|*.bin) continue ;;
+        esac
+        sed -i 's/\r$//' "$f" 2>/dev/null || true
+    done < <(LC_ALL=C grep -rlI $'\r' "$@" 2>/dev/null || true)
+}

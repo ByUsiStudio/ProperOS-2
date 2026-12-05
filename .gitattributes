@@ -1,0 +1,31 @@
+# 统一换行符：这是 Linux 项目，构建、镜像、shebang、Makefile 都必须是 LF。
+# Windows 上 core.autocrlf=true 会把工作区写成 CRLF，导致：
+#   - live initramfs 的 #!/bin/busybox sh 变成 "sh\r" → applet not found → 内核 panic
+#   - properos-session 等 #!/bin/sh 脚本首行解析失败 → 图形会话起不来（黑屏）
+#   - 内核 Makefile 出现 "missing separator"，无法交叉编译
+# 因此强制所有文本文件以 LF 检出，二进制文件保持原样。
+* text=auto eol=lf
+
+# 二进制 / 镜像类，禁止换行转换与 diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary
+*.gz   binary
+*.xz   binary
+*.zst  binary
+*.bz2  binary
+*.zip  binary
+*.iso  binary
+*.img  binary
+*.qcow2 binary
+*.ppkg binary
+*.jspk binary
+*.deb  binary
+*.efi  binary
+*.fd   binary
+*.bin  binary
+*.o    binary
+*.a    binary

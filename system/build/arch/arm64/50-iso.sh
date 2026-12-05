@@ -16,10 +16,16 @@ IR="$WORK/initramfs-live-arm64"
 rm -rf "$IR"
 mkdir -p "$IR"/{bin,sbin,dev,proc,sys,run,tmp}
 install -Dm755 "$ROOT/bin/busybox" "$IR/bin/busybox"
-for a in sh mount umount mkdir mknod ln ls cat sleep switch_root grep sed awk blkid df; do
+# busybox-static 没有 blkid applet，链上只会得到 "blkid: applet not found" 的悬空命令；
+# init 也不依赖它（用 mount -t iso9660 + /sys/class/block/*/size 枚举介质）。
+for a in sh mount umount mkdir mknod ln ls cat sleep switch_root grep sed awk df; do
     ln -sf busybox "$IR/bin/$a"
 done
 install -Dm755 "$REPO/installer/init" "$IR/init"
+# installer/init 是 #!/bin/busybox sh 脚本：Windows 工作区检出为 CRLF 时，
+# shebang 里的 \r 会被当成 applet 名（sh\r），busybox 报 applet not found、
+# 返回 127，/init 直接死掉 → "Attempted to kill init" 内核 panic。必须清洗。
+lf_fix "$IR"
 chmod 1777 "$IR/tmp"
 ( cd "$IR" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 ) > "$STAGE/boot/initramfs-live.img"
 
