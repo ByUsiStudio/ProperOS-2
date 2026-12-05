@@ -14,7 +14,6 @@ iso/
 iso-auto/
 *.tar.xz
 *.log
-/kernel/host/
 
 # 编辑器
 .idea/
