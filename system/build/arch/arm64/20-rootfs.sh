@@ -63,6 +63,18 @@ if [ ! -x "$ROOT/usr/bin/whiptail" ]; then
     chroot "$ROOT" bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq whiptail" || warn "whiptail 安装失败"
 fi
 
+# systemd-timesyncd 是独立包（只有 systemd 不含该二进制）。Debian 12 的
+# debootstrap --include 有时不会真正落这个包，只留下 overlay 里的
+# timesyncd.conf 与单元链接，systemd 找不到二进制就静默跳过对时。
+# 后果是设备时钟停在上次关机时间，apt 报 "Release file ... is not valid yet"。
+# 这里按二进制是否存在来判断并补装，不能只看配置文件。
+if [ ! -x "$ROOT/usr/lib/systemd/systemd-timesyncd" ] &&
+   [ ! -x "$ROOT/lib/systemd/systemd-timesyncd" ]; then
+    log "补装 systemd-timesyncd"
+    chroot "$ROOT" bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq systemd-timesyncd" \
+        || warn "systemd-timesyncd 安装失败：APT 可能因时间不准而失败"
+fi
+
 log "安装 ProperOS 组件"
 # 25.0.0 起应用以 .ppkg 交付（/opt/properos/apps）。旧 rootfs 里的 .jspk 与
 # 上一版生成的 .desktop 全部清掉，避免两套格式并存导致桌面出现重复图标。

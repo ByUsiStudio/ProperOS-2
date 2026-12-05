@@ -21,12 +21,26 @@ cd "$SRC"
 log "归一化内核源码换行（CRLF → LF）"
 lf_fix "$SRC"
 
-log "生成 arm64 基线配置"
-make -s defconfig
+# 基线配置：优先用仓库里保存的 defconfig（上一次成功构建的完整配置）。
+# 只用 `make defconfig` 从零生成会丢驱动——arm64 defconfig 里 BLK_DEV_SR /
+# CDROM / SCSI_VIRTIO / DRM_VIRTIO_GPU 等是 =m 或未选，而本内核 CONFIG_MODULES=n，
+# 于是安装器找不到光驱（"installation media ... not found"）、qemu 里也没有 GPU
+# 节点。保存的 defconfig 已经包含这些内建项，必须作为基线叠加增量修改。
+BASE_CFG="$REPO/kernel/properos_25.0.0_arm64_defconfig"
+if [ -f "$BASE_CFG" ]; then
+    log "使用仓库基线配置 $BASE_CFG"
+    # Windows 工作区里该文件可能是 CRLF；kconfig 不接受带 \r 的行
+    tr -d '\r' < "$BASE_CFG" > .config
+    make -s olddefconfig
+else
+    log "生成 arm64 基线配置（无保存的 defconfig）"
+    make -s defconfig
+fi
 
 log "叠加 ProperOS Mobile 配置"
 ./scripts/config \
     --disable MODULES --disable MODULE_SIG --disable DEBUG_INFO --disable DEBUG_INFO_DWARF5 \
+    --enable DEBUG_INFO_NONE \
     --enable NAMESPACES --enable UTS_NS --enable IPC_NS --enable PID_NS --enable NET_NS --enable USER_NS \
     --enable CGROUPS --enable CGROUP_PIDS --enable CGROUP_FREEZER --enable CGROUP_BPF --enable CGROUP_SCHED \
     --enable MEMCG --enable SECCOMP --enable SECCOMP_FILTER --enable BPF_SYSCALL --enable BPF_JIT \
@@ -35,6 +49,9 @@ log "叠加 ProperOS Mobile 配置"
     --enable BLK_DEV_INITRD --enable RD_GZIP \
     --enable EFI --enable EFI_STUB --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_MMIO \
     --enable VIRTIO_BLK --enable VIRTIO_NET --enable VIRTIO_CONSOLE --enable VIRTIO_GPU \
+    --enable DRM_VIRTIO_GPU --enable VIRTIO_INPUT \
+    --enable SCSI --enable BLK_DEV_SR --enable CDROM --enable CHR_DEV_SG --enable SCSI_VIRTIO \
+    --enable USB_STORAGE --enable USB_UAS \
     --enable DRM --enable DRM_SIMPLEDRM --enable FB --enable FRAMEBUFFER_CONSOLE --enable VT \
     --enable SYSFB --enable SYSFB_SIMPLEFB --disable FB_EFI \
     --enable SERIAL_AMBA_PL011 --enable SERIAL_AMBA_PL011_CONSOLE \
@@ -76,7 +93,8 @@ log "关键配置校验"
 FAIL=0
 for k in CONFIG_OVERLAY_FS CONFIG_EROFS_FS CONFIG_USER_NS CONFIG_CGROUPS CONFIG_VETH \
          CONFIG_NF_TABLES CONFIG_IP_NF_NAT CONFIG_NETFILTER_ADVANCED CONFIG_BPF_SYSCALL \
-         CONFIG_DRM_SIMPLEDRM CONFIG_SYSFB_SIMPLEFB CONFIG_EFI_STUB CONFIG_VIRTIO_BLK CONFIG_F2FS_FS; do
+         CONFIG_DRM_SIMPLEDRM CONFIG_SYSFB_SIMPLEFB CONFIG_EFI_STUB CONFIG_VIRTIO_BLK CONFIG_F2FS_FS \
+         CONFIG_BLK_DEV_SR CONFIG_CDROM CONFIG_SCSI_VIRTIO CONFIG_DRM_VIRTIO_GPU CONFIG_ISO9660_FS; do
     if grep -q "^$k=y" .config; then
         printf '  %-34s y\n' "$k"
     else
