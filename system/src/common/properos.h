@@ -25,6 +25,8 @@
 #define PROPEROS_CODENAME "Mobile"
 #define PROPEROS_VENDOR "ByUsi Studio"
 #define PROPEROS_AUTHOR "北啊呢"
+#define PROPEROS_GF_EMAIL "support@byusistudio.fun"
+#define PROPEROS_EMAIL "properos@byusistudio.fun"
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define PATH_MAX_LEN 512
