@@ -1,0 +1,24 @@
+{
+  "version": "25.0.0",
+  "buildDate": "2026-11-27",
+  "products": [
+    {
+      "key": "iso",
+      "file": "ProperOS-25.0.0-arm64.iso",
+      "size": "770.58 MB",
+      "sha": "8160cac66d30e52af51492b9a6a7cecc2a10d3ac48a27898189fe3a15214ae04"
+    },
+    {
+      "key": "img",
+      "file": "ProperOS-25.0.0-arm64.img",
+      "size": "0 KB",
+      "sha": ""
+    },
+    {
+      "key": "source",
+      "file": "ProperOS-25.0.0-source.zip",
+      "size": "58.09 MB",
+      "sha": ""
+    }
+  ]
+}
