@@ -27,3 +27,5 @@ system/delivery/
 *.db
 /.workbuddy/
 /.build/acc*
+/.build/verify*
+/.build/plasma*
