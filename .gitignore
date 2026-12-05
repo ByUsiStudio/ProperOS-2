@@ -14,6 +14,7 @@ iso/
 iso-auto/
 *.tar.xz
 *.log
+/kernel/host/
 
 # 编辑器
 .idea/
@@ -25,5 +26,4 @@ system/delivery/
 
 # 其他
 *.db
-*.log
 .workbuddy/
