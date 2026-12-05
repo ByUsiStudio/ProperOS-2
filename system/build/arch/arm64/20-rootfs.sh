@@ -194,7 +194,7 @@ LABEL=properos-system  /          ext4   defaults,noatime              0 1
 LABEL=properos-data    /data      ext4   defaults,noatime,nosuid,nodev 0 2
 # ESP 平时只读：解锁标记（/proloader/unlock）放在这里，运行期不允许
 # 普通写路径改动；proloader unlock/relock 需要时临时 remount rw。
-LABEL=PROPEROS         /boot/efi  vfat   ro,umask=0077                  0 2
+LABEL=PROPEROS         /boot/efi  vfat   rw,umask=0077                  0 2
 tmpfs                  /tmp       tmpfs  defaults,nosuid,nodev,mode=1777 0 0
 EOF
 
