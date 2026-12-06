@@ -16,6 +16,8 @@ mkdir -p "$STAGE/$NAME"
 cd "$ROOT"
 cp -a README.md NOTICE .gitignore src apps build installer overlay tools docs kernel site \
       "$STAGE/$NAME/"
+# CHANGELOG 放在仓库根目录，与 GitHub Release 的发布标识一起维护
+cp -a ../CHANGELOG.md "$STAGE/$NAME/"
 
 # 清掉编译中间产物，只保留源码
 find "$STAGE/$NAME/src" -name '*.o' -o -name '*.a' -o -name '*.d' | xargs -r rm -f

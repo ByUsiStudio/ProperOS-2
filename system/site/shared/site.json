@@ -1,6 +1,7 @@
 {
   "version": "25.0.0",
-  "buildDate": "2026-11-27",
+  "release": "25.0.0v3",
+  "buildDate": "2026-12-06",
   "products": [
     {
       "key": "iso",

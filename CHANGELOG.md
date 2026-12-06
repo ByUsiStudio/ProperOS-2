@@ -1,0 +1,45 @@
+# Changelog
+
+ProperOS 的版本变更记录。
+
+- 系统标识：`ProperOS`（保持不变）
+- 系统版本：`25.0.0`（保持不变）
+
+## [25.0.0v3] - 2026-12-06
+
+### 新增
+
+- 原生应用接入 Wayland `zwp_text_input_v3` 与 `wl_keyboard`：输入框直接使用
+  KWin 拉起的 Maliit 系统输入法，支持中文候选、多语言与输入法自带皮肤；
+  `properos-app`、终端以及消息/文件/时钟等原生 C 应用统一走这条路径。
+- 新增 `src/gfx/proto/text-input-unstable-v3` 客户端协议实现。
+- 桌面基线升级到 Debian trixie / Plasma 6.3.6，移动外壳改为
+  `org.kde.plasma.mobileshell`。
+
+### 修复
+
+- 修复 `apt install` 绕过 `deb → .ppkg` 转换的问题：`dpkg-shim` 现在扫描完整
+  参数表识别 `--unpack` / `-i`，兼容 apt 把 `--status-fd`、`--force-*` 放在
+  动作前面的调用方式，并展开 `--recursive` 临时目录。
+- 修复原生应用运行在 Wayland 下仍直接读 evdev、收不到合成器键盘与系统输入法
+  事件的问题；统一改为 `wl_poll_events()`。
+- 修复 KWin 输入法配置：`InputMethod` 改为 Maliit 的 `.desktop` 路径，旧值
+  `maliit-keyboard` 不会真正启动输入法。
+- 修复 `plasmashellrc` 可能落到空白 `org.kde.plasma.nano` 导致黑屏的问题，
+  启动时固定为 mobileshell。
+- 虚拟 GPU（virtio-gpu / qxl / bochs 等）不再直接跳过 Plasma：先尝试
+  KWin/Wayland，超时仍未点亮输出再回落 framebuffer。
+
+### 变更
+
+- `properos-session` 改用 `startplasmamobile`，`KDE_SESSION_VERSION` 按实际
+  Plasma 主版本设置；不再向 `startplasma-wayland` 传无效的 `--inputmethod`。
+- ARM64 构建增加 rootfs suite 校验：旧 bookworm rootfs 会直接报错并要求重新
+  debootstrap，避免 Qt5/Qt6 与 glibc 混装。
+- README、NOTICE、官网站点与相关文档同步 Debian trixie / Plasma Mobile 6.3。
+
+### 兼容性说明
+
+- 系统标识仍为 `ProperOS`，`PROPEROS_VERSION`、`/etc/os-release` 中的版本仍为
+  `25.0.0`；`25.0.0v3` 仅作为 GitHub Release 的发布标识/标签使用。
+- 从 25.0.0 旧 rootfs 升级时请删除 rootfs 后重新 debootstrap，再重新构建镜像。

@@ -2,6 +2,10 @@
 
 ---
 
+[CHANGELOG.md](CHANGELOG.md)
+
+---
+
 系统源码、Linux 内核源码、
 应用源码、官网工程、构建脚本、安装器、overlay、文档、内核产物一次性齐全。
 
@@ -113,5 +117,5 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
 
 ## 五、版本
 
-ProperOS 25.0.0 (Two Dot Five) · arm64 · Debian bookworm 基底 · Plasma Mobile 5.27
+ProperOS 25.0.0 (Two Dot Five) · arm64 · Debian trixie 基底 · Plasma Mobile 6.3.6
 Linux 7.3.6 · 引导 ProLoader / GRUB EFI · 应用格式 .ppkg
