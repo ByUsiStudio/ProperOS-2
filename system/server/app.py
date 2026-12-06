@@ -1001,6 +1001,13 @@ class Handler(BaseHTTPRequestHandler):
         expires_at = auth.iso_in(config.unlock_ttl)
         with db.session(config.db_path) as conn:
             user = self._require_user(conn)
+            current = db.get_device(conn, device_id)
+            if (
+                current is not None
+                and current["user_id"] is not None
+                and int(current["user_id"]) != int(user["user_id"])
+            ):
+                raise ApiError(403, "device_owned", "该设备已绑定其他账户")
             db.upsert_device(
                 conn,
                 device_id,
@@ -1081,10 +1088,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "device_revoked", "该设备已被管理员解绑")
             if not db.mark_unlock_used(conn, int(row["id"]), now, request.client_ip):
                 raise ApiError(403, "key_already_used", "解锁密钥已被使用")
+            # 设备已绑定用户时保留原归属，避免验证密钥时静默改绑。
+            owner_id = (
+                None
+                if device is not None and device["user_id"] is not None
+                else (int(row["user_id"]) if row["user_id"] is not None else None)
+            )
             db.upsert_device(
                 conn,
                 device_id,
-                int(row["user_id"]) if row["user_id"] is not None else None,
+                owner_id,
                 now,
                 ip=request.client_ip,
                 platform=str(data.get("platform") or "")[:64],

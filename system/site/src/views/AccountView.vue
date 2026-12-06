@@ -5,18 +5,21 @@ import AppIcon from '../components/AppIcon.vue';
 /*
  * ProperOS 账户入口
  * 对接 yunserverapi.520world.top，该服务再对接 www.cdifit.cn（Cloudreve v4）账户 API。
- * API 地址可用 ?api=https://... 或 localStorage 覆盖。
+ * API 地址固定为线上服务，不从 URL 参数或 localStorage 读取。
  */
 const params = new URLSearchParams(location.search);
 const API = (
-  params.get('api') ||
-  localStorage.getItem('properos.api') ||
   window.PROPEROS_API_BASE ||
   'https://yunserverapi.520world.top'
 ).replace(/\/+$/, '');
-const afterLogin = (params.get('redirect') || '').startsWith('/')
-  ? params.get('redirect')
-  : '';
+
+/** 只接受站内绝对路径，拒绝 `//host`、`/\\host` 等协议相对写法。 */
+function safeRedirect(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('/')) return '';
+  if (raw.startsWith('//') || raw.startsWith('/\\')) return '';
+  return raw;
+}
+const afterLogin = safeRedirect(params.get('redirect'));
 
 const mode = ref('login');
 const token = ref(localStorage.getItem('properos.token') || '');

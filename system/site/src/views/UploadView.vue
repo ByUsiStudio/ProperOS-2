@@ -7,10 +7,7 @@ import AppIcon from '../components/AppIcon.vue';
  * 直接对接 Yun 后端的 /api/v1/store/packages/upload。
  * 账户 token 与 AccountView 共用 localStorage 的 properos.token / properos.user。
  */
-const params = new URLSearchParams(location.search);
 const API = (
-  params.get('api') ||
-  localStorage.getItem('properos.api') ||
   window.PROPEROS_API_BASE ||
   'https://yunserverapi.520world.top'
 ).replace(/\/+$/, '');
