@@ -177,7 +177,7 @@ install -Dm644 "$REPO/installer/proloader.conf" "$ROOT/etc/properos/proloader.co
 # systemd 单元带尾 \r 也会告警。这里统一清洗成 LF。
 log "归一化脚本换行（CRLF → LF）"
 lf_fix "$ROOT/etc" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$ROOT/usr/lib/properos" \
-       "$ROOT/usr/lib/systemd/system" "$ROOT/usr/local/sbin"
+       "$ROOT/usr/lib/systemd/system" "$ROOT/usr/share/applications" "$ROOT/usr/local/sbin"
 
 log "安装内核与 initramfs"
 install -Dm644 "$DIST/kernel/Image-properos-25.0.0" "$ROOT/boot/Image-properos-25.0.0"

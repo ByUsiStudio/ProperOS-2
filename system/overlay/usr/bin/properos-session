@@ -37,19 +37,10 @@ if [ ! -e /dev/dri/card0 ]; then
     start_shell "没有 /dev/dri/card0"
 fi
 
-# ---- 虚拟 GPU 不走 Plasma ----
-# KWin 在 virtio-gpu / qxl / bochs 这类虚拟 GPU 上会主动关掉原子模式设置
-# （日志："Atomic Mode Setting disabled on GPU /dev/dri/card0 because of cursor
-# offset issues in virtual machines"），退回 legacy setcrtc。而接管 VT 时
-# KDSETMODE(KD_GRAPHICS) 已让 fbcon 把 framebuffer 断电（connector dpms=Off），
-# legacy 路径只设模式、不重新点亮 connector —— 实测结果是：kwin_wayland 和
-# plasmashell 都健康、QEMU 的 scanout 却一直是黑的，几分钟后彻底关掉。
-# 用户态补不了这个属性（只有持 DRM master 的进程能写，echo on 返回 EPERM）。
-# 所以这类设备直接走已经验证可用的 framebuffer 桌面；真机 GPU 才启 Plasma。
-# 需要强行验证 Plasma 时用 PROPEROS_FORCE_PLASMA=1。
-# 注意 /sys/class/drm/card0/device 指向的是「承载 GPU 的设备」，对 virtio-gpu
-# 来说那是 PCI 设备（DRIVER=virtio-pci），真正的 virtio_gpu 驱动在它的
-# virtio0 子设备上，所以要把两级都读出来再匹配。
+# ---- 虚拟 GPU 也先走 KWin / Wayland ----
+# 25.0.0 起原生应用统一按 Wayland 客户端实现（text-input-v3 + wl_keyboard），
+# 只有真正没有合成器的环境才使用 framebuffer 内置键盘。virtio-gpu / qxl 这类
+# 虚拟 GPU 以前被直接跳过；现在先尝试 KWin，仍然点不亮再由看门狗回落。
 drm_ids() {
     if [ -r /sys/class/drm/card0/device/uevent ]; then
         cat /sys/class/drm/card0/device/uevent 2>/dev/null
@@ -59,14 +50,14 @@ drm_ids() {
     done
 }
 DRM_IDS="$(drm_ids)"
-if [ "${PROPEROS_FORCE_PLASMA:-0}" != "1" ]; then
-    case "$DRM_IDS" in
-        # virtio-gpu（PCI 1af4:1050）/ qxl / bochs / vmwgfx / vboxvideo / vkms
-        *virtio_gpu*|*PCI_ID=1AF4:1050*|*qxl*|*bochs*|*vmwgfx*|*vboxvideo*|*vkms*)
-            start_shell "DRM 驱动是虚拟 GPU，KWin 在它上面点不亮输出"
-            ;;
-    esac
-fi
+VIRTUAL_GPU=0
+case "$DRM_IDS" in
+    # virtio-gpu（PCI 1af4:1050）/ qxl / bochs / vmwgfx / vboxvideo / vkms
+    *virtio_gpu*|*PCI_ID=1AF4:1050*|*qxl*|*bochs*|*vmwgfx*|*vboxvideo*|*vkms*)
+        VIRTUAL_GPU=1
+        echo "properos-session: 检测到虚拟 GPU，先尝试 KWin/Wayland" >&2
+        ;;
+esac
 
 UID_N=$(id -u)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_N}"
@@ -145,10 +136,10 @@ else
 fi
 SPID=$!
 
-# ---- 运行时看门狗（真机上的意外情况）----
-# 上面已经按驱动把虚拟 GPU 排除掉了，这里兜的是真机上的少数异常：
-# KWin 起不来、或者起来了却始终没把输出点亮（例如某个新驱动的 DPMS 行为不对）。
-# 任一已连接的输出处于 DPMS On 就算画面是亮的。
+# ---- 运行时看门狗（真机与虚拟 GPU 共用）----
+# 虚拟 GPU 先尝试 KWin，但给它更短的等待时间：点不亮就尽快回落 framebuffer。
+# KWin 起不来、或者起来了却始终没把输出点亮（例如某个新驱动的 DPMS 行为不对）
+# 都会触发回落。任一已连接的输出处于 DPMS On 就算画面是亮的。
 drm_is_on() {
     for d in /sys/class/drm/card*-*; do
         [ -e "$d/status" ] || continue
@@ -159,8 +150,16 @@ drm_is_on() {
     return 1
 }
 
-# 真机上 KWin 初始化通常 1-10 秒。PROPEROS_PLASMA_TIMEOUT 可覆盖。
-READY_TIMEOUT="${PROPEROS_PLASMA_TIMEOUT:-240}"
+# 真机上 KWin 初始化通常 1-10 秒。虚拟 GPU 若点不亮，尽快回落。
+if [ "$VIRTUAL_GPU" = "1" ]; then
+    DEFAULT_READY=90
+    DEFAULT_POST=10
+else
+    DEFAULT_READY=240
+    DEFAULT_POST=30
+fi
+READY_TIMEOUT="${PROPEROS_PLASMA_TIMEOUT:-$DEFAULT_READY}"
+POST_WAIT="${PROPEROS_PLASMA_POST_WAIT:-$DEFAULT_POST}"
 KOK=0
 i=0
 while [ "$i" -lt "$READY_TIMEOUT" ]; do
@@ -176,9 +175,9 @@ done
 
 [ "$KOK" = "1" ] || start_shell "Plasma 未能在 ${READY_TIMEOUT} 秒内启动 KWin"
 
-# KWin 起来后再等 30 秒：原子模式设置会在接管的同时把输出点亮，
-# 走不通的路上它会一直灭着。
-sleep 30
+# KWin 起来后再等一段时间：原子模式设置会在接管的同时把输出点亮，
+# 走不通的路上它会一直灭着。虚拟 GPU 只等 10 秒。
+sleep "$POST_WAIT"
 drm_is_on || start_shell "KWin 没能点亮显示输出"
 
 # 再兜一层：KWin 活着但 plasmashell 迟迟不出现（QML 加载失败等），
@@ -200,3 +199,6 @@ while kill -0 "$SPID" 2>/dev/null ||
       pgrep -x plasmashell >/dev/null 2>&1; do
     sleep 2
 done
+
+echo "properos-session: 会话进程已退出，交给 systemd 重启" >&2
+exit 1

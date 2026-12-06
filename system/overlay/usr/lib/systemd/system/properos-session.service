@@ -26,7 +26,7 @@ ExecStart=/bin/sh /usr/bin/properos-session
 # session scope——它们因此逃出本单元的 cgroup（systemctl status 里 Tasks: 0），
 # systemd 停服务时收不到。残留的 KWin 会继续占着 DRM master 和 tty1，
 # 下次会话（或兜底桌面）就拿不到显示。停止时按名字收尸。
-ExecStop=-/bin/sh -c 'pkill -x plasmashell; pkill -x kwin_wayland; pkill -x startplasma-wayland'
+ExecStop=-/bin/sh -c 'pkill -x plasmashell; pkill -x kwin_wayland; pkill -x plasma_session; pkill -x startplasmamobile; pkill -x startplasma-wayland'
 # 会话崩溃时重试，连续失败交给 properos-shell（用户可 systemctl start properos-shell）
 Restart=on-failure
 RestartSec=6
