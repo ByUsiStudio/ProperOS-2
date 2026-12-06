@@ -23,6 +23,8 @@ start_shell() {
     if [ -n "$SPID" ]; then kill "$SPID" 2>/dev/null || true; fi
     pkill -x plasmashell 2>/dev/null || true
     pkill -x kwin_wayland 2>/dev/null || true
+    pkill -x plasma_session 2>/dev/null || true
+    pkill -x startplasmamobile 2>/dev/null || true
     pkill -x startplasma-wayland 2>/dev/null || true
     sleep 1
     # fbcon 只在前台 VT 上重绘；切到空闲 VT，避免被控制台输出一帧帧盖掉

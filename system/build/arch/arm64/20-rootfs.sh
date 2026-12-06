@@ -15,6 +15,17 @@ nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,
 console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail,\
 libwayland-dev,libc6-dev,linux-libc-dev"
 
+# 旧 rootfs 不能原地跨版本升级到 Plasma 6：那会把 glibc/Qt/KDE 混在一起。
+# 发现 suite 不一致时直接报错，要求删掉 rootfs 重新 debootstrap。
+if [ -f "$ROOT/etc/os-release" ]; then
+    ROOT_CODENAME=$(sed -n 's/^VERSION_CODENAME=//p' "$ROOT/etc/os-release" | tr -d '"' | head -1)
+    if [ -n "$ROOT_CODENAME" ] && [ "$ROOT_CODENAME" != "$SUITE" ]; then
+        warn "现有 rootfs 是 Debian $ROOT_CODENAME，与目标 $SUITE 不一致"
+        warn "请先删除 $ROOT 重新 debootstrap，避免 Qt5/Qt6 与 glibc 混装"
+        exit 1
+    fi
+fi
+
 if [ ! -f "$ROOT/etc/debian_version" ]; then
     log "debootstrap arm64 → $ROOT"
     rm -rf "$ROOT"; mkdir -p "$ROOT"
