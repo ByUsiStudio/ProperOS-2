@@ -47,8 +47,11 @@ function downloadHref(key) {
     </div>
 
     <div class="wrap footer-bottom">
-      <span>© {{ year }} ByUsi Studio · ProperOS 25.0.0 · Two Dot Five</span>
-      <span>应用包前缀 <code>miao.byusistudio</code> · 源码开放</span>
+      <span>© {{ year }} ByUsi Studio · ProperOS {{ info.version }} · Two Dot Five</span>
+      <span>
+        发布标识 <b class="foot-release mono">{{ info.release }}</b> · 应用包前缀
+        <code>miao.byusistudio</code>
+      </span>
     </div>
   </footer>
 </template>

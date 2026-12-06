@@ -11,13 +11,13 @@ export const nav = [
 ];
 
 export const hero = {
-  eyebrow: 'ARM64 · Linux 7.3.6 · KDE Plasma Mobile',
+  eyebrow: 'ARM64 · Linux 7.3.6 · KDE Plasma Mobile 6.3.6',
   title: ['把完整的 Linux', '装进口袋'],
   lede: 'ProperOS 25.0.0 Mobile 是面向 ARM64 移动设备的完整发行版。不是模拟器，也不是启动器：自研引导链、图形安装向导、真实的 Plasma 桌面，以及 11 个直接读取 `procfs`、`sysfs`、V4L2 的系统应用，全部在你的设备上运行。',
   primaryCta: '下载安装 ISO',
   secondaryCta: '查看上手步骤',
   meta: [
-    { value: '769 MB', label: 'UEFI 安装镜像' },
+    { value: '770.58 MB', label: 'UEFI 安装镜像' },
     { value: '4 步', label: '图形安装向导' },
     { value: '11 个', label: '系统应用' },
     { value: 'GPL-2.0', label: '源码开放' },
@@ -25,7 +25,8 @@ export const hero = {
   bootLog: [
     { state: 'ok', text: 'ProLoader · slot A verified' },
     { state: 'ok', text: 'StBoot · /data mounted' },
-    { state: 'ok', text: 'plasma-mobile session ready' },
+    { state: 'ok', text: 'plasma-mobile 6.3.6 · ready' },
+    { state: 'ok', text: 'maliit · text-input-v3' },
   ],
 };
 
@@ -43,7 +44,7 @@ export const features = [
     size: 'lg',
     title: '真正的 Plasma Mobile 桌面',
     body: '桌面是 KDE Plasma Mobile 本体：KWin 合成、mobileshell、QuickSettings 与抽屉。无 GPU 时由 llvmpipe 软件渲染；没有 DRM 的环境自动落到自绘的 framebuffer 桌面。',
-    ticks: ['会话由 systemd 拉起，`plasmashellrc` 锁定 mobileshell', '触摸 / 鼠标 / 键盘走 Wayland seat，输入框使用系统输入法'],
+    ticks: ['会话由 systemd 拉起，`plasmashellrc` 锁定 mobileshell', '触摸 / 鼠标 / 键盘走 Wayland seat，输入框由 KWin 拉起 Maliit 系统输入法'],
   },
   {
     id: 'terminal',
@@ -271,7 +272,7 @@ export const footerColumns = [
     title: '链接',
     links: [
       { label: 'Gitee 仓库', href: 'https://gitee.com/properos/properos2', external: true },
-      { label: 'GitHub', href: 'https://github.com', external: true },
+      { label: '版本发布', href: 'https://gitee.com/properos/properos2/releases', external: true },
       { label: '回到顶部', href: '#top' },
     ],
   },

@@ -1,8 +1,24 @@
 <script setup>
+import { computed } from 'vue';
 import PhoneFrame from './PhoneFrame.vue';
 import RichText from './RichText.vue';
 import AppIcon from './AppIcon.vue';
 import { hero } from '../data/content';
+import { productAvailable, useSiteInfo } from '../composables/useSiteInfo';
+
+const info = useSiteInfo();
+
+const iso = computed(() => info.products.find((p) => p.key === 'iso'));
+const isoAvailable = computed(() => productAvailable(iso.value, info.ready));
+const isoHref = computed(() =>
+  iso.value ? iso.value.href : '/download/ProperOS-25.0.0-arm64.iso'
+);
+
+const meta = computed(() =>
+  hero.meta.map((item, index) =>
+    index === 0 ? { ...item, value: isoAvailable.value ? iso.value.size : '待发布' } : item
+  )
+);
 </script>
 
 <template>
@@ -14,7 +30,10 @@ import { hero } from '../data/content';
 
     <div class="wrap hero-inner">
       <div class="hero-copy">
-        <p class="eyebrow pill"><span class="dot"></span>{{ hero.eyebrow }}</p>
+        <p class="eyebrow pill">
+          <span class="dot"></span>{{ hero.eyebrow }}
+          <span class="eyebrow-release mono">{{ info.release }}</span>
+        </p>
         <h1>
           {{ hero.title[0] }}<br />
           <em>{{ hero.title[1] }}</em>
@@ -22,7 +41,11 @@ import { hero } from '../data/content';
         <RichText class="lede" tag="p" :text="hero.lede" />
 
         <div class="hero-actions">
-          <RouterLink class="btn btn-primary" :to="{ path: '/', hash: '#download' }">
+          <a v-if="isoAvailable" class="btn btn-primary" :href="isoHref" download>
+            <AppIcon name="download" />
+            {{ hero.primaryCta }}
+          </a>
+          <RouterLink v-else class="btn btn-primary" :to="{ path: '/', hash: '#download' }">
             <AppIcon name="download" />
             {{ hero.primaryCta }}
           </RouterLink>
@@ -33,7 +56,7 @@ import { hero } from '../data/content';
         </div>
 
         <ul class="hero-meta">
-          <li v-for="item in hero.meta" :key="item.label">
+          <li v-for="item in meta" :key="item.label">
             <strong>{{ item.value }}</strong>
             <span>{{ item.label }}</span>
           </li>
@@ -60,7 +83,7 @@ import { hero } from '../data/content';
         <div class="boot-card" aria-hidden="true">
           <div class="boot-head">
             <span class="mono">boot.log</span>
-            <span class="boot-tag mono">aarch64</span>
+            <span class="boot-tag mono">{{ info.release }}</span>
           </div>
           <p v-for="line in hero.bootLog" :key="line.text" class="boot-line">
             <span class="ok">[ {{ line.state }} ]</span>

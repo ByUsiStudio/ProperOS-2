@@ -3,12 +3,15 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import BrandMark from './BrandMark.vue';
 import { nav } from '../data/content';
+import { useSiteInfo } from '../composables/useSiteInfo';
 
 const route = useRoute();
+const info = useSiteInfo();
 const menuOpen = ref(false);
 const scrolled = ref(false);
 const onDark = ref(false);
 const activeSection = ref('');
+const headerEl = ref(null);
 const sections = nav.filter((item) => item.section).map((item) => item.section);
 
 function closeMenu() {
@@ -17,6 +20,8 @@ function closeMenu() {
 
 function update() {
   scrolled.value = window.scrollY > 8;
+
+  if (menuOpen.value && window.innerWidth > 900) closeMenu();
 
   const mid = 34;
   onDark.value = Array.from(document.querySelectorAll('[data-dark]')).some((zone) => {
@@ -39,17 +44,29 @@ function onKeydown(event) {
   if (event.key === 'Escape') closeMenu();
 }
 
+function onDocumentClick(event) {
+  if (!menuOpen.value) return;
+  if (headerEl.value && !headerEl.value.contains(event.target)) closeMenu();
+}
+
+watch(menuOpen, (open) => {
+  document.body.style.overflow = open ? 'hidden' : '';
+});
+
 onMounted(() => {
   update();
   window.addEventListener('scroll', update, { passive: true });
   window.addEventListener('resize', update, { passive: true });
   window.addEventListener('keydown', onKeydown);
+  document.addEventListener('click', onDocumentClick);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', update);
   window.removeEventListener('resize', update);
   window.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('click', onDocumentClick);
+  document.body.style.overflow = '';
 });
 
 watch(
@@ -63,13 +80,15 @@ watch(
 </script>
 
 <template>
-  <header class="site-header" :class="{ 'is-stuck': scrolled, 'on-dark': onDark }" id="top">
+  <header ref="headerEl" class="site-header" :class="{ 'is-stuck': scrolled, 'on-dark': onDark }" id="top">
     <div class="wrap">
       <div class="header-inner">
         <RouterLink class="brand" to="/" aria-label="ProperOS 首页" @click="closeMenu">
           <BrandMark :size="32" />
           <span class="brand-text">ProperOS</span>
-          <span class="brand-ver">25.0.0</span>
+          <span class="brand-ver" :title="'系统版本 ' + info.version + ' · 发布标识 ' + info.release">
+            {{ info.release }}
+          </span>
         </RouterLink>
 
         <nav id="nav" class="nav" :class="{ 'is-open': menuOpen }" aria-label="主导航">
