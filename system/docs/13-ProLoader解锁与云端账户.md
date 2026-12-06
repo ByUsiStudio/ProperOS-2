@@ -13,7 +13,7 @@ proloader                # 打开图形解锁窗口（无图形环境自动回�
 proloader unlock --no-gui
 proloader status         # 0=已解锁，1=未解锁
 proloader device-id      # A1B2-C3D4-E5F6-7890
-proloader --server https://yunserverapi.properos.fun unlock
+proloader --server https://yunserverapi.520world.top unlock
 ```
 
 图形窗口用 gfx + ui 软键盘自绘（Wayland 会话里是窗口，否则 fbdev），
@@ -101,7 +101,7 @@ sudo: ProLoader is locked.  (locked_rc=1)
 
 - 公共 API：`/health`、注册/登录、`/api/v1/unlock/request|verify`、
   应用商店包列表/下载。
-- 管理后台 **仅** `/ht_admin`；其他路径 302 到 [**https://www.properos.fun**](https://www.properos.fun)。
+- 管理后台 **仅** `/ht_admin`；其他路径 302 到 [**https://www.520world.top**](https://www.520world.top)。
 - 首次启动生成临时管理密钥并在 stdout 打印横幅；临时密钥登录后强制进入
   `/ht_admin/change-key` 改密，改密前其他后台页面全部重定向。
 - 后台相对布局 + 淡绿配色，包含仪表盘、用户、解锁密钥、应用包。
@@ -131,7 +131,7 @@ python3 test_cdifit.py    # 10 项 Cdifit 适配层测试（本地 mock）
 ## 6. 官网账户入口
 
 - 新增 `system/site/account.html` + `assets/account.js`，导航栏「账户」。
-- 登录/注册直接调用 [**https://yunserverapi.properos.fun**](https://yunserverapi.properos.fun)；检测到
+- 登录/注册直接调用 [**https://yunserverapi.520world.top**](https://yunserverapi.520world.top)；检测到
   `cdifit: true` 时显示「使用 Cdifit 账户登录」「去 Cdifit 注册账户」，
   邮箱密码登录失败会提示改用 OAuth。登录后可获取 ProLoader 解锁密钥
   （设备码 + 一次性密钥）。
@@ -162,7 +162,7 @@ python3 test_cdifit.py    # 10 项 Cdifit 适配层测试（本地 mock）
    回归（相机帧率、音频输出、调制解调器路径等），并确认构建机上 arm64
    动态链接（Wayland）依赖齐全。
 2. Cdifit OAuth 需要在 Cdifit 管理端登记 ProperOS 的 client_id/secret 与回调
-   [**https://yunserverapi.properos.fun/api/v1/cdifit/oauth/callback**](https://yunserverapi.properos.fun/api/v1/cdifit/oauth/callback)；当前代码
+   [**https://yunserverapi.520world.top/api/v1/cdifit/oauth/callback**](https://yunserverapi.520world.top/api/v1/cdifit/oauth/callback)；当前代码
    已按 Cloudreve v4 文档实现，拿到凭据后即可联调。若站点开启 Turnstile，
    密码登录必须走 OAuth。
 3. sudo 门禁依赖构建时 divert；已有系统升级时需要在打包脚本里重复执行。
