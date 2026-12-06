@@ -8,6 +8,7 @@ export const nav = [
   { label: '下载', to: { path: '/', hash: '#download' }, section: 'download' },
   { label: '上手', to: { path: '/', hash: '#start' }, section: 'start' },
   { label: '账户', to: { path: '/account' }, section: null },
+  { label: '上传', to: { path: '/upload' }, section: null },
 ];
 
 export const hero = {
@@ -264,6 +265,7 @@ export const footerColumns = [
     links: [
       { label: '构建指南', to: { path: '/', hash: '#start' } },
       { label: '应用清单', to: { path: '/', hash: '#apps' } },
+      { label: '上传应用包', to: { path: '/upload' } },
       { label: '已知限制', to: { path: '/', hash: '#limits' } },
       { label: '源码包', download: 'source' },
     ],

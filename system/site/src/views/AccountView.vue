@@ -14,6 +14,9 @@ const API = (
   window.PROPEROS_API_BASE ||
   'https://yunserverapi.520world.top'
 ).replace(/\/+$/, '');
+const afterLogin = (params.get('redirect') || '').startsWith('/')
+  ? params.get('redirect')
+  : '';
 
 const mode = ref('login');
 const token = ref(localStorage.getItem('properos.token') || '');
@@ -151,6 +154,10 @@ async function submit() {
     password.value = '';
     resetCaptcha();
     setMessage('');
+    if (afterLogin) {
+      location.href = afterLogin;
+      return;
+    }
   } catch (error) {
     if (error.data && error.data.error === 'captcha_required') {
       await loadCaptcha();
@@ -392,6 +399,14 @@ onMounted(() => {
               {{ keyBusy ? '请求中…' : '获取 ProLoader 解锁密钥' }}
             </button>
             <div v-if="keyVisible" class="keybox">{{ keyText }}</div>
+          </div>
+
+          <div class="device-block upload-entry">
+            <label>开发者上传</label>
+            <p class="field-hint">上传 .ppkg / .papp 应用包，审核通过后进入应用目录。</p>
+            <RouterLink class="btn btn-ghost btn-block" to="/upload">
+              前往上传应用包
+            </RouterLink>
           </div>
 
           <p class="auth-msg" :class="{ ok: messageOk }" role="status">{{ message }}</p>

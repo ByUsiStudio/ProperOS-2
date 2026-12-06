@@ -104,7 +104,7 @@ watch(
             <RouterLink
               v-else
               :to="item.to"
-              :class="{ 'is-active': route.path === '/account' }"
+              :class="{ 'is-active': route.path === (item.to.path || '/') }"
               @click="closeMenu"
             >
               {{ item.label }}

@@ -41,6 +41,11 @@ const active = computed(() => startTabs.find((tab) => tab.id === activeId.value)
               <pre><code>{{ active.code }}</code></pre>
             </div>
             <p class="panel-hint"><RichText :text="active.hint" /></p>
+            <div v-if="activeId === 'app'" class="panel-actions">
+              <RouterLink class="btn btn-primary" to="/upload">
+                上传应用到 ProperOS
+              </RouterLink>
+            </div>
           </div>
         </Transition>
       </div>

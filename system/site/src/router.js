@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import HomeView from './views/HomeView.vue';
 import AccountView from './views/AccountView.vue';
+import UploadView from './views/UploadView.vue';
 
 const HEADER_OFFSET = 88;
 
@@ -36,6 +37,8 @@ const router = createRouter({
     { path: '/', name: 'home', component: HomeView },
     { path: '/account', name: 'account', component: AccountView },
     { path: '/account.html', redirect: '/account' },
+    { path: '/upload', name: 'upload', component: UploadView },
+    { path: '/upload.html', redirect: '/upload' },
     { path: '/index.html', redirect: '/' },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
@@ -51,11 +54,14 @@ const router = createRouter({
   },
 });
 
+const TITLES = {
+  account: 'ProperOS 账户 · 登录与注册',
+  upload: '上传应用包 · ProperOS 开发者',
+};
+
 router.afterEach((to) => {
   document.title =
-    to.name === 'account'
-      ? 'ProperOS 账户 · 登录与注册'
-      : 'ProperOS 25.0.0v3 — 面向 ARM64 移动设备的 Linux 发行版';
+    TITLES[to.name] || 'ProperOS 25.0.0v3 — 面向 ARM64 移动设备的 Linux 发行版';
 });
 
 export default router;
