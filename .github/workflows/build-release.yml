@@ -1,0 +1,142 @@
+# ProperOS 25.0.0 · 构建并发布 GitHub Release
+#
+# 触发：Actions →「构建并发布」→ Run workflow，在表单里填写发布标签和 Release 标题。
+# 构建链：10-kernel → 20-rootfs → 30-initramfs → 40-image → 50-iso（ARM64）
+# 发布物：安装 ISO + .sha256、源码包；磁盘镜像超过 GitHub 单文件 2GB 上限，
+#        勾选 upload_img 时用 xz 压缩后再上传。
+name: 构建并发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签（如 25.0.0v3，不存在时会基于本次提交创建）
+        required: true
+        type: string
+      title:
+        description: Release 标题
+        required: true
+        type: string
+      draft:
+        description: 以草稿形式发布
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 标记为预发布
+        required: false
+        default: false
+        type: boolean
+      upload_img:
+        description: 同时上传磁盘镜像（xz 压缩，压缩后需小于 2GB）
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # GitHub 单作业上限 6 小时；rootfs 里的 Plasma Mobile 在 aarch64 模拟下安装很慢
+    timeout-minutes: 350
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            debootstrap qemu-user-static binfmt-support \
+            xorriso squashfs-tools mtools gdisk dosfstools e2fsprogs cpio \
+            gzip xz-utils zstd bc flex bison libssl-dev libelf-dev libncurses-dev \
+            pkg-config python3 rsync file kmod zip unzip wget curl ca-certificates
+
+          # 20-rootfs.sh 要在 chroot 里执行 aarch64 的 apt，依赖内核级 binfmt
+          sudo mount binfmt_misc -t binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          sudo update-binfmts --enable qemu-aarch64
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: 检查 debootstrap 是否支持 trixie
+        run: |
+          # ubuntu-latest 自带的 debootstrap 可能不认识 trixie（Debian 13）。
+          # 缺脚本时从 Debian 官方源取同版本包替换；debootstrap 只提供脚本数据，替换风险很低。
+          if [ ! -f /usr/share/debootstrap/scripts/trixie ]; then
+            pkg=$(curl -fsSL https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.gz \
+                  | gunzip | awk '/^Package: debootstrap$/{f=1} f&&/^Filename:/{print $2; exit}')
+            curl -fsSL -o /tmp/debootstrap.deb "https://deb.debian.org/debian/$pkg"
+            sudo dpkg -i --force-depends /tmp/debootstrap.deb
+          fi
+          test -f /usr/share/debootstrap/scripts/trixie
+
+      - name: 构建内核 / rootfs / 镜像 / ISO
+        run: |
+          # 10-kernel.sh 固定使用 $WORK/linux-arm64（root 下 WORK=/root/build），
+          # 把仓库自带的内核源码树链接过去，免去下载/解压内核源码包。
+          sudo mkdir -p /root/build/cache
+          sudo ln -sfn "$GITHUB_WORKSPACE/kernel/arm64" /root/build/linux-arm64
+          # 仓库里的脚本没有可执行位（Windows 工作区），all.sh 会直接调用子脚本
+          sudo chmod +x system/build/arch/arm64/*.sh system/build/*.sh 2>/dev/null || true
+          # 不用仓库里提交的旧二进制，强制从本次源码重新编译
+          sudo rm -rf system/src/build
+          sudo -E bash system/build/arch/arm64/all.sh
+          # 构建产物属 root，后面打包/发布步骤用普通用户访问
+          sudo chown -R "$(id -u):$(id -g)" system/dist
+
+      - name: 打包源码
+        run: bash system/tools/package-source.sh
+
+      - name: 校验产物
+        run: |
+          ls -lh system/dist
+          test -f system/dist/ProperOS-25.0.0-arm64.iso
+          test -f system/dist/ProperOS-25.0.0-arm64.iso.sha256
+          test -f system/dist/ProperOS-25.0.0-source.zip
+
+      - name: 创建 Release 并上传产物
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          UPLOAD_IMG: ${{ inputs.upload_img }}
+        run: |
+          set -euo pipefail
+
+          files=(
+            system/dist/ProperOS-25.0.0-arm64.iso
+            system/dist/ProperOS-25.0.0-arm64.iso.sha256
+            system/dist/ProperOS-25.0.0-source.zip
+          )
+
+          if [ "$UPLOAD_IMG" = "true" ]; then
+            xz -T0 -6 -k system/dist/ProperOS-25.0.0-arm64.img
+            ( cd system/dist && sha256sum ProperOS-25.0.0-arm64.img.xz > ProperOS-25.0.0-arm64.img.xz.sha256 )
+            files+=(
+              system/dist/ProperOS-25.0.0-arm64.img.xz
+              system/dist/ProperOS-25.0.0-arm64.img.xz.sha256
+            )
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 已存在的 Release：覆盖同名产物并同步标题
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" --title "$TITLE"
+          else
+            args=(--title "$TITLE" --target "$GITHUB_SHA" --generate-notes)
+            [ "$DRAFT" = "true" ] && args+=(--draft)
+            [ "$PRERELEASE" = "true" ] && args+=(--prerelease)
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+          fi
