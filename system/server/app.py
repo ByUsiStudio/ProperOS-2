@@ -27,6 +27,7 @@ import signal
 import socketserver
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -98,19 +99,23 @@ def _safe_account_redirect(raw: str) -> str:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.path.join(BASE_DIR, "properos.db")
 DEFAULT_PACKAGES_DIR = os.path.join(BASE_DIR, "packages")
+DEFAULT_UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
 
 MAX_JSON_BODY = 256 * 1024
 MAX_FORM_BODY = 64 * 1024
 MAX_PATH_LENGTH = 2048
+MAX_PENDING_UPLOADS = 20
+MAX_PACKAGE_CATEGORIES = 10
 
 DEFAULT_PORT = 9790
 DEFAULT_TOKEN_TTL_HOURS = 24 * 7
 DEFAULT_ADMIN_SESSION_HOURS = 8
 DEFAULT_UNLOCK_HOURS = 24
 
-# 失败限流（进程内）：普通登录 / 解锁校验
+# 失败限流（进程内）：普通登录 / 解锁校验 / 修改密码
 LOGIN_LIMITER = auth.RateLimiter(limit=12, window_seconds=300.0)
 VERIFY_LIMITER = auth.RateLimiter(limit=30, window_seconds=300.0)
+PASSWORD_LIMITER = auth.RateLimiter(limit=10, window_seconds=600.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -144,6 +149,8 @@ class Config:
     port: int = DEFAULT_PORT
     db_path: str = DEFAULT_DB
     packages_dir: str = DEFAULT_PACKAGES_DIR
+    uploads_dir: str = DEFAULT_UPLOADS_DIR
+    upload_max_bytes: int = 128 * 1024 * 1024
     token_ttl: int = DEFAULT_TOKEN_TTL_HOURS * 3600
     admin_session_ttl: int = DEFAULT_ADMIN_SESSION_HOURS * 3600
     unlock_ttl: int = DEFAULT_UNLOCK_HOURS * 3600
@@ -164,12 +171,21 @@ class Config:
         packages_dir = os.path.abspath(
             os.environ.get("PROPEROS_PACKAGES_DIR") or DEFAULT_PACKAGES_DIR
         )
+        uploads_dir = os.path.abspath(
+            os.environ.get("PROPEROS_UPLOADS_DIR") or DEFAULT_UPLOADS_DIR
+        )
         bootstrap = (os.environ.get("PROPEROS_BOOTSTRAP_ADMIN_KEY") or "").strip()
         return cls(
             host=host,
             port=_env_int("PORT", DEFAULT_PORT, 0, 65535),
             db_path=db_path,
             packages_dir=packages_dir,
+            uploads_dir=uploads_dir,
+            upload_max_bytes=_env_int(
+                "PROPEROS_UPLOAD_MAX_MB", 128, 1, 4096
+            )
+            * 1024
+            * 1024,
             token_ttl=_env_int(
                 "PROPEROS_TOKEN_TTL_HOURS", DEFAULT_TOKEN_TTL_HOURS, 0, 24 * 365
             )
@@ -395,11 +411,81 @@ PUBLIC_PACKAGE_FIELDS = (
     "sha256",
     "updated_at",
     "download_url",
+    "download_count",
+    "last_downloaded_at",
 )
 
 
 def public_package(package: dict) -> dict:
     return {key: package[key] for key in PUBLIC_PACKAGE_FIELDS if key in package}
+
+
+def enrich_packages(
+    packages: list, stats: dict
+) -> list:
+    """合并下载统计；没有记录的包补 0，保证客户端字段稳定。"""
+    enriched = []
+    for package in packages:
+        item = public_package(package)
+        stat = stats.get((str(item.get("id")), str(item.get("version"))))
+        item["download_count"] = int(stat["download_count"]) if stat else 0
+        item["last_downloaded_at"] = stat["last_downloaded_at"] if stat else None
+        enriched.append(item)
+    return enriched
+
+
+def filter_packages(
+    packages: list,
+    query: str = "",
+    category: str = "",
+) -> list:
+    """按关键词（id/名称/简介/作者/文件名）与分类过滤，大小写不敏感。"""
+    keyword = (query or "").strip().lower()
+    wanted = (category or "").strip().lower()
+    selected = []
+    for package in packages:
+        if wanted:
+            categories = [
+                str(value).strip().lower()
+                for value in package.get("categories") or []
+            ]
+            if wanted not in categories:
+                continue
+        if keyword:
+            haystack = " ".join(
+                str(package.get(key) or "")
+                for key in ("id", "name", "summary", "description", "author", "filename")
+            ).lower()
+            if keyword not in haystack:
+                continue
+        selected.append(package)
+    return selected
+
+
+def audit_safe(
+    conn: Any,
+    actor_type: str,
+    actor: str,
+    action: str,
+    *,
+    target: str = "",
+    ip: str = "",
+    detail: str = "",
+) -> None:
+    """写审计日志；失败只打日志，不影响主流程。"""
+    try:
+        db.add_audit(
+            conn,
+            auth.utcnow_iso(),
+            actor_type,
+            actor,
+            action,
+            target=target,
+            ip=ip,
+            detail=detail,
+        )
+    except Exception as exc:  # 审计不阻断业务
+        sys.stderr.write("[properos-yun] 审计日志写入失败：%s\n" % exc)
 
 
 # --------------------------------------------------------------------------- #
@@ -637,6 +723,15 @@ class Handler(BaseHTTPRequestHandler):
                         conn, username, auth.hash_password(auth.new_token(24)), now
                     )
                     user = db.find_user_by_username(conn, username)
+                    audit_safe(
+                        conn,
+                        "user",
+                        username,
+                        "user.register",
+                        target=email,
+                        ip=request.client_ip,
+                        detail="cdifit",
+                    )
             self._send_json(
                 201,
                 {
@@ -666,6 +761,14 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except sqlite3.IntegrityError:
                 raise ApiError(409, "username_taken", "用户名已被占用")
+            audit_safe(
+                conn,
+                "user",
+                username,
+                "user.register",
+                target=username,
+                ip=request.client_ip,
+            )
         self._send_json(
             201, {"user_id": user_id, "username": username}, head_only=head_only
         )
@@ -880,6 +983,18 @@ class Handler(BaseHTTPRequestHandler):
         expires_at = auth.iso_in(config.unlock_ttl)
         with db.session(config.db_path) as conn:
             user = self._require_user(conn)
+            db.upsert_device(
+                conn,
+                device_id,
+                int(user["user_id"]),
+                now,
+                ip=request.client_ip,
+                platform=str(data.get("platform") or "")[:64],
+                app_version=str(data.get("app_version") or "")[:64],
+            )
+            device = db.get_device(conn, device_id)
+            if device is not None and device["revoked_at"]:
+                raise ApiError(403, "device_revoked", "该设备已被管理员解绑")
             key = ""
             unlock_id = 0
             for _ in range(3):
@@ -943,8 +1058,20 @@ class Handler(BaseHTTPRequestHandler):
             if str(row["device_id"]) != device_id:
                 VERIFY_LIMITER.record(limiter_key)
                 raise ApiError(403, "device_mismatch", "密钥与设备不匹配")
+            device = db.get_device(conn, device_id)
+            if device is not None and device["revoked_at"]:
+                raise ApiError(403, "device_revoked", "该设备已被管理员解绑")
             if not db.mark_unlock_used(conn, int(row["id"]), now, request.client_ip):
                 raise ApiError(403, "key_already_used", "解锁密钥已被使用")
+            db.upsert_device(
+                conn,
+                device_id,
+                int(row["user_id"]) if row["user_id"] is not None else None,
+                now,
+                ip=request.client_ip,
+                platform=str(data.get("platform") or "")[:64],
+                app_version=str(data.get("app_version") or "")[:64],
+            )
 
             username = row["username"] or "admin"
             unlock_id = int(row["id"])
@@ -954,9 +1081,370 @@ class Handler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
+    # -- 用户自助 ---------------------------------------------------------- #
+    def _api_me(self, request: Request, match: Any, head_only: bool) -> None:
+        config = self.server.config
+        now = auth.utcnow_iso()
+        with db.session(config.db_path) as conn:
+            token_row = self._require_user(conn)
+            user_id = int(token_row["user_id"])
+            user = db.get_user(conn, user_id)
+            if user is None:
+                raise ApiError(401, "invalid_token", "用户不存在或已删除")
+            stats = db.user_unlock_stats(conn, user_id, now)
+            device_count = db.count_user_devices(conn, user_id)
+        self._send_json(
+            200,
+            {
+                "user": {
+                    "id": user_id,
+                    "username": str(user["username"]),
+                    "created_at": user["created_at"],
+                    "last_login_at": user["last_login_at"],
+                },
+                "devices": device_count,
+                "unlocks": stats,
+            },
+            head_only=head_only,
+        )
+
+    def _api_password(self, request: Request, match: Any, head_only: bool) -> None:
+        if cdifit.enabled():
+            raise ApiError(
+                409,
+                "cdifit_managed",
+                "Cdifit 账户密码请在 www.cdifit.cn 修改",
+            )
+        data = self._read_json()
+        old_password = data.get("old_password")
+        new_password = data.get("new_password")
+        if not isinstance(old_password, str) or not old_password:
+            raise ApiError(400, "invalid_password", "请输入旧密码")
+        if not auth.valid_password(new_password):
+            raise ApiError(400, "invalid_password", "新密码至少 8 位（最多 1024 位）")
+
+        config = self.server.config
+        now = auth.utcnow_iso()
+        with db.session(config.db_path) as conn:
+            token_row = self._require_user(conn)
+            user_id = int(token_row["user_id"])
+            limiter_key = "password:" + str(user_id)
+            if PASSWORD_LIMITER.is_limited(limiter_key):
+                raise ApiError(429, "too_many_attempts", "尝试次数过多，请稍后再试")
+            user = db.get_user(conn, user_id)
+            if user is None:
+                raise ApiError(401, "invalid_token", "用户不存在或已删除")
+            if not auth.verify_password(old_password, str(user["password_hash"])):
+                PASSWORD_LIMITER.record(limiter_key)
+                raise ApiError(403, "invalid_old_password", "旧密码不正确")
+            PASSWORD_LIMITER.reset(limiter_key)
+
+            db.update_user_password(conn, user_id, auth.hash_password(new_password))
+            db.delete_user_tokens(conn, user_id)
+            token = auth.new_token()
+            expires_at = auth.iso_in(config.token_ttl)
+            db.create_api_token(
+                conn, auth.token_hash(token), user_id, now, expires_at
+            )
+            audit_safe(
+                conn,
+                "user",
+                str(user["username"]),
+                "user.password_change",
+                target=str(user["username"]),
+                ip=request.client_ip,
+            )
+        self._send_json(
+            200,
+            {"ok": True, "token": token, "expires_at": expires_at},
+            head_only=head_only,
+        )
+
+    def _api_logout(self, request: Request, match: Any, head_only: bool) -> None:
+        raw_token = self._bearer_token()
+        with db.session(self.server.config.db_path) as conn:
+            token_row = self._require_user(conn)
+            if raw_token:
+                db.delete_api_token(conn, auth.token_hash(raw_token))
+            audit_safe(
+                conn,
+                "user",
+                str(token_row["username"]),
+                "user.logout",
+                target=str(token_row["username"]),
+                ip=request.client_ip,
+            )
+        self._send_json(200, {"ok": True}, head_only=head_only)
+
+    def _api_unlocks(self, request: Request, match: Any, head_only: bool) -> None:
+        config = self.server.config
+        now = auth.utcnow_iso()
+        status = (request.q("status") or "").strip().lower() or None
+        if status not in (None, "active", "used", "expired", "revoked"):
+            raise ApiError(400, "invalid_status", "status 不合法")
+        try:
+            limit = int(request.q("limit") or "20")
+            offset = int(request.q("offset") or "0")
+        except ValueError:
+            raise ApiError(400, "invalid_pagination", "limit/offset 必须是整数")
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
+
+        with db.session(config.db_path) as conn:
+            token_row = self._require_user(conn)
+            user_id = int(token_row["user_id"])
+            rows = db.list_user_unlocks(
+                conn, user_id, now, limit, offset, status
+            )
+            total = db.count_user_unlocks(conn, user_id, now, status)
+            items = [
+                {
+                    "id": int(row["id"]),
+                    "key_masked": row["key_masked"],
+                    "device_id": row["device_id"],
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "expires_at": row["expires_at"],
+                    "used_at": row["used_at"],
+                    "revoked_at": row["revoked_at"],
+                }
+                for row in rows
+            ]
+        self._send_json(
+            200,
+            {"ok": True, "total": total, "limit": limit, "offset": offset, "items": items},
+            head_only=head_only,
+        )
+
+    def _api_devices(self, request: Request, match: Any, head_only: bool) -> None:
+        with db.session(self.server.config.db_path) as conn:
+            token_row = self._require_user(conn)
+            rows = db.list_user_devices(conn, int(token_row["user_id"]))
+            items = [
+                {
+                    "device_id": row["device_id"],
+                    "display_name": row["display_name"],
+                    "platform": row["platform"],
+                    "app_version": row["app_version"],
+                    "first_seen_at": row["first_seen_at"],
+                    "last_seen_at": row["last_seen_at"],
+                    "last_ip": row["last_ip"],
+                    "status": "revoked" if row["revoked_at"] else "active",
+                }
+                for row in rows
+            ]
+        self._send_json(200, {"ok": True, "items": items}, head_only=head_only)
+
+    # -- 用户上传应用包（待审核） ------------------------------------------ #
+    def _api_package_upload(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        config = self.server.config
+        catalog = self.server.catalog
+        package_id = (request.q("id") or "").strip()
+        version = (request.q("version") or "").strip()
+        raw_filename = (request.q("filename") or "").strip()
+        filename = os.path.basename(raw_filename.replace("\\", "/"))
+        if not catalog.ID_RE.fullmatch(package_id):
+            raise ApiError(400, "invalid_package_id", "包 ID 不合法")
+        if not catalog.VERSION_RE.fullmatch(version):
+            raise ApiError(400, "invalid_version", "版本号不合法")
+        if not filename or filename != raw_filename:
+            raise ApiError(400, "invalid_filename", "文件名不合法")
+        extension = os.path.splitext(filename)[1].lower()
+        if extension not in catalog.ALLOWED_SUFFIXES:
+            raise ApiError(400, "invalid_filename", "只接受 .ppkg / .papp 文件")
+
+        categories = []
+        for part in (request.q("categories") or "").replace("，", ",").split(","):
+            value = part.strip()[:32]
+            if value and value not in categories:
+                categories.append(value)
+            if len(categories) >= MAX_PACKAGE_CATEGORIES:
+                break
+
+        now = auth.utcnow_iso()
+        with db.session(config.db_path) as conn:
+            token_row = self._require_user(conn)
+            user_id = int(token_row["user_id"])
+            username = str(token_row["username"])
+            if catalog.find(package_id, version) is not None:
+                raise ApiError(409, "version_exists", "该版本已存在")
+            if db.find_pending_upload(conn, package_id, version) is not None:
+                raise ApiError(409, "upload_pending", "该版本已有待审核上传")
+            if db.count_user_pending_uploads(conn, user_id) >= MAX_PENDING_UPLOADS:
+                raise ApiError(
+                    429,
+                    "too_many_pending_uploads",
+                    "待审核上传过多，请等待审核完成",
+                )
+
+            length = self._request_length(config.upload_max_bytes)
+            os.makedirs(config.uploads_dir, exist_ok=True)
+            digest = hashlib.sha256()
+            fd, part_path = tempfile.mkstemp(
+                prefix="upload-", suffix=".part", dir=config.uploads_dir
+            )
+            remaining = length
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            self.close_connection = True
+                            raise ApiError(400, "incomplete_body", "上传内容不完整")
+                        handle.write(chunk)
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                stored_name = "upload-%s%s" % (secrets.token_hex(16), extension)
+                final_path = os.path.join(config.uploads_dir, stored_name)
+                os.replace(part_path, final_path)
+            except Exception:
+                try:
+                    os.unlink(part_path)
+                except OSError:
+                    pass
+                raise
+
+            sha256 = digest.hexdigest()
+            try:
+                upload_id = db.create_package_upload(
+                    conn,
+                    package_id=package_id,
+                    version=version,
+                    name=(request.q("name") or package_id).strip()[:128],
+                    summary=(request.q("summary") or "").strip()[:256],
+                    description=(request.q("description") or "").strip()[:4000],
+                    author=(request.q("author") or "").strip()[:128],
+                    categories=json.dumps(categories, ensure_ascii=False),
+                    filename=filename,
+                    stored_name=stored_name,
+                    extension=extension,
+                    size=length,
+                    sha256=sha256,
+                    uploader_user_id=user_id,
+                    uploader_name=username,
+                    now=now,
+                )
+            except sqlite3.IntegrityError:
+                try:
+                    os.unlink(final_path)
+                except OSError:
+                    pass
+                raise ApiError(409, "upload_pending", "该版本已有待审核上传")
+            except Exception:
+                try:
+                    os.unlink(final_path)
+                except OSError:
+                    pass
+                raise
+            audit_safe(
+                conn,
+                "user",
+                username,
+                "package.upload",
+                target="%s %s" % (package_id, version),
+                ip=request.client_ip,
+                detail=filename,
+            )
+        self._send_json(
+            201,
+            {
+                "ok": True,
+                "upload_id": upload_id,
+                "status": "pending",
+                "sha256": sha256,
+                "size": length,
+            },
+            head_only=head_only,
+        )
+
+    def _api_my_uploads(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        status = (request.q("status") or "").strip().lower() or None
+        if status not in (None, "pending", "approved", "rejected"):
+            raise ApiError(400, "invalid_status", "status 不合法")
+        try:
+            limit = int(request.q("limit") or "20")
+            offset = int(request.q("offset") or "0")
+        except ValueError:
+            raise ApiError(400, "invalid_pagination", "limit/offset 必须是整数")
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
+        with db.session(self.server.config.db_path) as conn:
+            token_row = self._require_user(conn)
+            user_id = int(token_row["user_id"])
+            rows = db.list_package_uploads(
+                conn, limit, offset, status=status, user_id=user_id
+            )
+            total = db.count_package_uploads(conn, status=status, user_id=user_id)
+            items = [
+                {
+                    "id": int(row["id"]),
+                    "package_id": row["package_id"],
+                    "version": row["version"],
+                    "name": row["name"],
+                    "size": int(row["size"]),
+                    "sha256": row["sha256"],
+                    "status": row["status"],
+                    "review_note": row["review_note"],
+                    "created_at": row["created_at"],
+                    "reviewed_at": row["reviewed_at"],
+                }
+                for row in rows
+            ]
+        self._send_json(
+            200,
+            {"ok": True, "total": total, "limit": limit, "offset": offset, "items": items},
+            head_only=head_only,
+        )
+
     def _api_packages(self, request: Request, match: Any, head_only: bool) -> None:
-        packages = [public_package(item) for item in self.server.catalog.scan()]
-        self._send_json(200, packages, head_only=head_only)
+        packages = filter_packages(
+            self.server.catalog.scan(),
+            request.q("q"),
+            request.q("category"),
+        )
+        sort_key = (request.q("sort") or "id").strip().lower()
+        with db.session(self.server.config.db_path) as conn:
+            stats = db.package_stats_map(conn)
+        items = enrich_packages(packages, stats)
+        if sort_key == "updated":
+            items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        elif sort_key == "name":
+            items.sort(key=lambda item: str(item.get("name") or item["id"]).lower())
+        elif sort_key == "downloads":
+            items.sort(
+                key=lambda item: (-int(item.get("download_count") or 0), item["id"])
+            )
+        else:
+            items.sort(key=lambda item: (item["id"].lower(), item["version"]))
+        try:
+            limit = int(request.q("limit") or "200")
+        except ValueError:
+            limit = 200
+        items = items[: max(1, min(limit, 500))]
+        self._send_json(200, items, head_only=head_only)
+
+    def _api_package_versions(
+        self, request: Request, match: Any, head_only: bool
+    ) -> None:
+        package_id = match.group("package_id")
+        packages = [
+            item for item in self.server.catalog.scan() if item["id"] == package_id
+        ]
+        if not packages:
+            raise ApiError(404, "package_not_found", "应用包不存在")
+        with db.session(self.server.config.db_path) as conn:
+            stats = db.package_stats_map(conn)
+        items = enrich_packages(packages, stats)
+        items.sort(key=lambda item: item["version"], reverse=True)
+        self._send_json(
+            200,
+            {"id": package_id, "versions": items},
+            head_only=head_only,
+        )
 
     def _api_package_download(
         self, request: Request, match: Any, head_only: bool
@@ -973,6 +1461,18 @@ class Handler(BaseHTTPRequestHandler):
             size = os.path.getsize(target)
         except OSError:
             raise ApiError(404, "package_not_found", "应用包不存在")
+
+        if not head_only and self.command != "HEAD":
+            try:
+                with db.session(self.server.config.db_path) as conn:
+                    db.increment_package_download(
+                        conn,
+                        str(package["id"]),
+                        str(package["version"]),
+                        auth.utcnow_iso(),
+                    )
+            except Exception as exc:  # 统计失败不应阻断下载
+                sys.stderr.write("[properos-yun] 下载统计写入失败：%s\n" % exc)
 
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
@@ -1026,6 +1526,24 @@ class Handler(BaseHTTPRequestHandler):
         return row
 
     # -- 请求体 ------------------------------------------------------------ #
+    def _request_length(self, max_bytes: int) -> int:
+        """上传接口用：只读取 Content-Length，不把整个文件放进内存。"""
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self.close_connection = True
+            raise ApiError(411, "length_required", "上传必须提供 Content-Length")
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self.close_connection = True
+            raise ApiError(400, "bad_content_length", "Content-Length 不合法")
+        if length <= 0:
+            raise ApiError(400, "empty_body", "上传内容为空")
+        if length > max_bytes:
+            self.close_connection = True
+            raise ApiError(413, "body_too_large", "上传文件过大")
+        return length
+
     def _read_body(self, max_bytes: int) -> bytes:
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
@@ -1229,6 +1747,26 @@ API_ROUTES = (
     (re.compile(r"^/api/v1/cdifit/2fa$"), {"POST"}, "_api_cdifit_2fa"),
     (re.compile(r"^/api/v1/unlock/request$"), {"POST"}, "_api_unlock_request"),
     (re.compile(r"^/api/v1/unlock/verify$"), {"POST"}, "_api_unlock_verify"),
+    (re.compile(r"^/api/v1/me$"), {"GET", "HEAD"}, "_api_me"),
+    (re.compile(r"^/api/v1/password$"), {"POST"}, "_api_password"),
+    (re.compile(r"^/api/v1/logout$"), {"POST"}, "_api_logout"),
+    (re.compile(r"^/api/v1/unlocks$"), {"GET", "HEAD"}, "_api_unlocks"),
+    (re.compile(r"^/api/v1/devices$"), {"GET", "HEAD"}, "_api_devices"),
+    (
+        re.compile(r"^/api/v1/store/packages/upload$"),
+        {"POST"},
+        "_api_package_upload",
+    ),
+    (
+        re.compile(r"^/api/v1/store/packages/uploads$"),
+        {"GET", "HEAD"},
+        "_api_my_uploads",
+    ),
+    (
+        re.compile(r"^/api/v1/store/packages/(?P<package_id>[^/]+)/versions$"),
+        {"GET", "HEAD"},
+        "_api_package_versions",
+    ),
     (re.compile(r"^/api/v1/store/packages$"), {"GET", "HEAD"}, "_api_packages"),
     (
         re.compile(
@@ -1271,7 +1809,9 @@ def _print_startup(
     if config.host in ("0.0.0.0", "::", ""):
         print("  本机入口 : http://127.0.0.1:%d/ht_admin" % port, flush=True)
     print("  数据库   : %s" % config.db_path, flush=True)
+    print("  数据库版本 : v%d" % db.SCHEMA_VERSION, flush=True)
     print("  应用包   : %s" % config.packages_dir, flush=True)
+    print("  上传目录 : %s" % config.uploads_dir, flush=True)
     if temp_key:
         print("-" * 78, flush=True)
         if reset:
@@ -1327,7 +1867,17 @@ def main(argv: Optional[list] = None) -> int:
     if args.db:
         config.db_path = os.path.abspath(args.db)
 
-    db.init_db(config.db_path)
+    migration = db.init_db(config.db_path)
+    if migration.get("backup"):
+        print(
+            "[properos-yun] 数据库已从 v%s 迁移到 v%s，迁移前备份：%s"
+            % (
+                migration.get("from_version"),
+                migration.get("to_version"),
+                migration.get("backup"),
+            ),
+            flush=True,
+        )
 
     with db.session(config.db_path) as conn:
         pepper_env = (os.environ.get("PROPEROS_PEPPER") or "").strip()

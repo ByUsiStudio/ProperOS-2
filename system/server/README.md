@@ -20,6 +20,7 @@ system/server/
   test_server.py          端到端测试（临时 DB、随机端口、不依赖外网）
   properos-yun.service    systemd 单元（0.0.0.0:9790）
   packages/               应用包目录（.ppkg / .papp + 同名 .json 元数据）
+  uploads/                用户上传的待审核包（通过后移入 packages/）
   README.md
 ```
 
@@ -75,6 +76,8 @@ python3 app.py
 | `PORT` | `9790` | 监听端口；`0` 表示随机端口（测试用） |
 | `PROPEROS_DB` | `system/server/properos.db` | SQLite 文件路径，自动建目录与建表 |
 | `PROPEROS_PACKAGES_DIR` | `system/server/packages` | 应用包目录 |
+| `PROPEROS_UPLOADS_DIR` | `system/server/uploads` | 用户上传待审核包的暂存目录 |
+| `PROPEROS_UPLOAD_MAX_MB` | `128` | 单个上传包的大小上限（MB） |
 | `PROPEROS_TOKEN_TTL_HOURS` | `168` | API `login` 返回令牌的有效小时数 |
 | `PROPEROS_ADMIN_SESSION_HOURS` | `8` | 后台会话 Cookie 有效小时数 |
 | `PROPEROS_UNLOCK_HOURS` | `24` | 解锁密钥有效期（默认 24 小时） |
@@ -85,6 +88,22 @@ python3 app.py
 | `PROPEROS_BOOTSTRAP_ADMIN_KEY` | 空 | 首次启动时用指定临时密钥代替随机生成（仍 `must_change=1`） |
 
 命令行参数可临时覆盖：`--host`、`--port`、`--db`、`--reset-admin-key`。
+
+## 数据库版本与自动迁移
+
+`db.py` 里 `SCHEMA_VERSION` 是当前结构版本（目前 **v5**），`MIGRATIONS` 按版本
+保存新增表/索引。启动时 `db.init_db()` 会：
+
+1. 读取 `meta.schema_version`；没有记录时按 v1 基线建表。
+2. 旧库版本低于当前版本时，先用 SQLite 在线备份 API 生成一致性快照
+   `<db>.bak-YYYYmmdd-HHMMSS`，再按顺序执行迁移。
+3. 每条迁移在单独事务里执行，失败立即 `ROLLBACK` 并拒绝启动；
+   不会出现“迁移到一半”的库。
+4. 已经是当前版本的库不会重复迁移，也不会产生多余备份。
+
+迁移只新增表与索引（`audit_logs`、`devices`、`package_uploads`、
+`package_stats`），不修改 v1 的旧表，因此旧数据、旧账号、旧解锁密钥全部保留。
+启动横幅会显示「数据库版本」；升级旧库时还会打印备份文件路径。
 
 ## 账户体系对接 www.cdifit.cn（Cloudreve v4）
 
@@ -224,11 +243,54 @@ curl -sS -X POST http://127.0.0.1:9790/api/v1/unlock/verify \
 
 成功时原子地把 `used_at` 置位，并发重复提交只有一个能成功。
 
+### 用户自助（均需要 Bearer token）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/v1/me` | 当前用户资料、设备数、解锁密钥统计 |
+| `POST /api/v1/password` | `{"old_password","new_password"}`；改密后旧 token 全部失效，返回新 token |
+| `POST /api/v1/logout` | 注销当前 token |
+| `GET /api/v1/unlocks` | 自己的解锁记录；`status` / `limit` / `offset` 可选 |
+| `GET /api/v1/devices` | 自己绑定过的设备、最近在线与 IP |
+
+`CDIFIT_MODE=proxy` 时密码由 Cdifit 管理，`/api/v1/password` 返回
+`409 cdifit_managed`。
+
 ### 应用包目录
 
-* `GET /api/v1/store/packages` → 数组（目录为空时 `[]`）。
+* `GET /api/v1/store/packages` → 数组（目录为空时 `[]`）。可选查询参数：
+  * `q`：按 id / 名称 / 简介 / 作者 / 文件名搜索；
+  * `category`：按分类精确筛选；
+  * `sort`：`id`（默认）/ `name` / `updated` / `downloads`；
+  * `limit`：默认 200，最大 500。
+  每个包额外返回 `download_count` 与 `last_downloaded_at`。
+* `GET /api/v1/store/packages/<id>/versions` → 该包所有版本及下载统计。
 * `GET /api/v1/store/packages/<id>/<version>/download` → 文件流
   （`Content-Type: application/octet-stream`、`Content-Disposition: attachment`）。
+  `GET` 成功下载会累加下载次数，`HEAD` 不计入。
+
+### 用户上传应用包（需要登录 + 后台审核）
+
+```bash
+curl -sS -X POST \
+  "http://127.0.0.1:9790/api/v1/store/packages/upload?id=notes&version=1.3.0&filename=notes-1.3.0.ppkg&name=Notes&summary=%E8%BD%BB%E9%87%8F%E7%AC%94%E8%AE%B0&author=alice&categories=utility,tools" \
+  -H "Authorization: Bearer <token>" \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @notes-1.3.0.ppkg
+# 201
+{"ok":true,"upload_id":1,"status":"pending","sha256":"...","size":12345}
+```
+
+* 元数据走查询参数，文件本体是原始字节（`Content-Type:
+  application/octet-stream`），不引入 multipart 解析。
+* 只接受 `.ppkg` / `.papp`；`id` / `version` 规则与包目录一致；
+  单文件默认上限 128 MB；普通用户最多同时保留 20 个待审核上传。
+* 同 `id + version` 已存在或已有待审核上传时返回 `409`。
+* `GET /api/v1/store/packages/uploads` 查看自己的上传及审核状态
+  （`pending` / `approved` / `rejected`，含审核备注）。
+* 文件先保存在 `PROPEROS_UPLOADS_DIR`；后台审核通过后才移动到
+  `packages/` 并生成同名 `.json` 元数据，随后出现在公开目录中。
+  拒绝不会删除文件，便于事后核查。
 
 包扫描规则：`packages/` 下扩展名为 `.ppkg` / `.papp` 的文件，可选同名
 `.json` 元数据（如 `notes-1.2.0.ppkg` + `notes-1.2.0.json`）：
@@ -257,10 +319,19 @@ curl -sS -X POST http://127.0.0.1:9790/api/v1/unlock/verify \
 ## 管理后台 `/ht_admin`
 
 * 唯一入口：`/ht_admin`（`/ht_admin/login` 同页）。未登录显示淡绿色登录页。
-* 页面：仪表盘、用户、解锁密钥、应用包、修改管理密钥、注销。
-* 仪表盘：用户数、解锁密钥（总数/已用/未用/已吊销）、应用包数、最近注册、最近解锁。
+* 页面：仪表盘、用户、设备、解锁密钥、应用包、上传审核、审计日志、
+  修改管理密钥、注销。
+* 仪表盘：用户数、解锁密钥（总数/已用/未用/已吊销）、应用包数、设备数、
+  待审核上传数、最近注册、最近解锁。
 * 解锁密钥页：输入 `device_id` 手动签发（明文只显示一次）、按状态筛选、吊销。
 * 用户页：搜索、翻页。
+* 设备页：按设备 ID / 用户名搜索；「解绑并停用」会阻止该设备继续解锁，
+  并吊销该设备所有未使用的解锁密钥。
+* 上传审核页：按待审核/已通过/已拒绝筛选；通过后发布到 `packages/` 并写元数据，
+  拒绝可填写原因。
+* 审计日志页：记录管理员登录/改密、密钥签发/吊销、设备解绑、包审核、
+  用户注册/改密/注销/上传等操作；支持按动作筛选与关键词搜索。
+* 应用包页显示每个包的下载次数与累计下载。
 * 样式内联、无外部资源、相对布局（`%`/`em`/`rem`/flex，无固定像素宽度），
   移动端可用；淡绿配色（`#E8F5E9` / `#2E7D32` / `#A5D6A7`）。
 * 会话 Cookie：`HttpOnly`、`SameSite=Lax`、`Path=/ht_admin`（HTTPS 可加 `Secure`）。
@@ -376,6 +447,7 @@ python3 test_server.py
 * 解锁密钥签发/验证/重复使用 403/设备不匹配/未知 404/格式 400/过期 403；
 * 后台手动签发、吊销、用户/包页面；
 * 应用包列表、下载、HEAD，以及 `../`、`%2F`、`%252e`、反斜杠、NUL 等穿越拒绝；
+* 新旧数据库迁移、设备绑定/停用、用户改密/注销、上传审核与审计日志；
 * 后台 Cookie 标志、CSRF、跨站 Origin 拒绝、错误响应不含堆栈。
 
 ## 安全说明与已知限制

@@ -38,6 +38,7 @@ SITE = "https://www.520world.top"
 sys.path.insert(0, ROOT)
 
 import auth  # noqa: E402  （测试里复用同一套哈希/密钥规则）
+import db  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -1147,6 +1148,233 @@ class TestAdminLogoutFlow(unittest.TestCase):
         self.assertEqual(result.status, 302)
         self.assertNotIn("properos_admin", self.client.cookies)
         self.assertIn("请输入管理密钥", self.client.get("/ht_admin").text)
+
+
+# --------------------------------------------------------------------------- #
+# 7. 旧库迁移
+# --------------------------------------------------------------------------- #
+class TestDatabaseMigration(unittest.TestCase):
+    def test_upgrade_v1_with_backup_and_preserve_data(self) -> None:
+        tmp_dir = tempfile.mkdtemp(prefix="properos-migrate-")
+        path = os.path.join(tmp_dir, "legacy.db")
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                conn.executescript(db.SCHEMA)
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('schema_version', '1')"
+                )
+                conn.execute(
+                    "INSERT INTO users(username, password_hash, created_at) "
+                    "VALUES('legacy', 'hash', '2026-01-01T00:00:00Z')"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            result = db.init_db(path)
+            self.assertEqual(result["from_version"], 1)
+            self.assertEqual(result["to_version"], db.SCHEMA_VERSION)
+            self.assertTrue(result["migrated"])
+            self.assertTrue(result["backup"])
+            self.assertTrue(os.path.exists(result["backup"]))
+
+            conn = sqlite3.connect(path)
+            try:
+                version = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()[0]
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                users = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE username='legacy'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(int(version), db.SCHEMA_VERSION)
+            for table in ("audit_logs", "devices", "package_uploads", "package_stats"):
+                self.assertIn(table, tables)
+            self.assertEqual(users, 1)
+
+            second = db.init_db(path)
+            self.assertFalse(second["migrated"])
+            self.assertIsNone(second["backup"])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# 8. 新增功能：设备 / 改密 / 上传审核 / 审计
+# --------------------------------------------------------------------------- #
+class TestNewFeatures(unittest.TestCase):
+    FORMAL_KEY = "New-Features-Admin-Key-2026"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.uploads_dir = tempfile.mkdtemp(prefix="properos-uploads-")
+        cls.server = ServerProcess(
+            extra_env={"PROPEROS_UPLOADS_DIR": cls.uploads_dir}
+        )
+        with open(
+            os.path.join(cls.server.packages_dir, "notes-1.2.0.ppkg"), "wb"
+        ) as handle:
+            handle.write(b"PPKG-notes")
+        with open(
+            os.path.join(cls.server.packages_dir, "notes-1.2.0.json"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            json.dump(
+                {
+                    "id": "notes",
+                    "name": "Notes",
+                    "version": "1.2.0",
+                    "categories": ["utility"],
+                    "author": "ByUsi",
+                },
+                handle,
+            )
+        cls.client = Client(cls.server.port)
+        cls.username = unique_name("newfeat")
+        try:
+            cls.token = register_and_login(cls.client, cls.username)
+            login = admin_login(cls.client, cls.server.temp_key)
+            assert login.status == 302, login.text
+            assert change_admin_key(cls.client, cls.FORMAL_KEY).status == 302
+        except Exception:
+            cls.server.stop()
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.stop()
+        shutil.rmtree(cls.uploads_dir, ignore_errors=True)
+
+    def test_user_devices_and_password(self) -> None:
+        request = self.client.post_json(
+            "/api/v1/unlock/request",
+            {"device_id": "feat-device-1", "platform": "properos"},
+            token=self.token,
+        )
+        self.assertEqual(request.status, 200, request.text)
+        key = request.json()["key"]
+        verified = self.client.post_json(
+            "/api/v1/unlock/verify", {"device_id": "feat-device-1", "key": key}
+        )
+        self.assertEqual(verified.status, 200, verified.text)
+
+        devices = self.client.get("/api/v1/devices", token=self.token).json()
+        self.assertTrue(
+            any(item["device_id"] == "feat-device-1" for item in devices["items"]),
+            devices,
+        )
+        unlocks = self.client.get("/api/v1/unlocks", token=self.token).json()
+        self.assertGreaterEqual(unlocks["total"], 1)
+
+        bad = self.client.post_json(
+            "/api/v1/password",
+            {"old_password": "wrong", "new_password": "NewSecret123"},
+            token=self.token,
+        )
+        self.assertEqual(bad.status, 403)
+        changed = self.client.post_json(
+            "/api/v1/password",
+            {"old_password": "SecretPass123", "new_password": "NewSecret123"},
+            token=self.token,
+        )
+        self.assertEqual(changed.status, 200, changed.text)
+        new_token = changed.json()["token"]
+        self.assertEqual(self.client.get("/api/v1/me", token=self.token).status, 401)
+        me = self.client.get("/api/v1/me", token=new_token)
+        self.assertEqual(me.status, 200)
+        self.assertEqual(me.json()["user"]["username"], self.username)
+
+        page = self.client.get("/ht_admin/devices")
+        self.assertEqual(page.status, 200)
+        csrf = extract_csrf(page.text)
+        revoked = self.client.post_form(
+            "/ht_admin/devices",
+            {"csrf": csrf, "device_id": "feat-device-1"},
+        )
+        self.assertEqual(revoked.status, 302, revoked.text)
+        blocked = self.client.post_json(
+            "/api/v1/unlock/request",
+            {"device_id": "feat-device-1"},
+            token=new_token,
+        )
+        self.assertEqual(blocked.status, 403)
+        self.assertEqual(blocked.json()["error"], "device_revoked")
+        self.__class__.token = new_token
+
+    def test_catalog_filter_and_upload_review(self) -> None:
+        filtered = self.client.get(
+            "/api/v1/store/packages?q=note&category=utility&sort=name"
+        ).json()
+        self.assertEqual([item["id"] for item in filtered], ["notes"])
+
+        payload = b"PPKG-uploaded"
+        query = urlencode(
+            {
+                "id": "featapp",
+                "version": "1.0.0",
+                "filename": "featapp-1.0.0.ppkg",
+                "name": "Feat App",
+                "summary": "uploaded",
+                "author": "tester",
+                "categories": "utility,tools",
+            }
+        )
+        upload = self.client.request(
+            "POST",
+            "/api/v1/store/packages/upload?" + query,
+            raw_body=payload,
+            content_type="application/octet-stream",
+            token=self.token,
+        )
+        self.assertEqual(upload.status, 201, upload.text)
+        upload_id = upload.json()["upload_id"]
+        mine = self.client.get(
+            "/api/v1/store/packages/uploads", token=self.token
+        ).json()
+        self.assertEqual(mine["items"][0]["status"], "pending")
+
+        page = self.client.get("/ht_admin/uploads")
+        self.assertEqual(page.status, 200)
+        csrf = extract_csrf(page.text)
+        approved = self.client.post_form(
+            "/ht_admin/uploads/%d/approve" % upload_id, {"csrf": csrf}
+        )
+        self.assertEqual(approved.status, 302, approved.text)
+        catalog = self.client.get("/api/v1/store/packages").json()
+        self.assertTrue(
+            any(
+                item["id"] == "featapp" and item["version"] == "1.0.0"
+                for item in catalog
+            ),
+            catalog,
+        )
+
+        downloaded = self.client.get("/api/v1/store/packages/featapp/1.0.0/download")
+        self.assertEqual(downloaded.status, 200)
+        self.assertEqual(downloaded.body, payload)
+        versions = self.client.get("/api/v1/store/packages/featapp/versions").json()
+        self.assertEqual(versions["versions"][0]["download_count"], 1)
+
+        for path in (
+            "/ht_admin/devices",
+            "/ht_admin/uploads?status=all",
+            "/ht_admin/logs",
+            "/ht_admin/packages",
+        ):
+            result = self.client.get(path)
+            self.assertEqual(result.status, 200, path)
+        logs = self.client.get("/ht_admin/logs").text
+        for action in ("package.approve", "admin.login", "admin.key_change"):
+            self.assertIn(action, logs)
 
 
 if __name__ == "__main__":
