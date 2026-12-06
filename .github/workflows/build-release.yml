@@ -58,15 +58,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
-            debootstrap qemu-user-static binfmt-support \
+            debootstrap qemu-user \
             xorriso squashfs-tools mtools gdisk dosfstools e2fsprogs cpio \
             gzip xz-utils zstd bc flex bison libssl-dev libelf-dev libncurses-dev \
             pkg-config python3 rsync file kmod zip unzip wget curl ca-certificates
 
-          # 20-rootfs.sh 要在 chroot 里执行 aarch64 的 apt，依赖内核级 binfmt
-          sudo mount binfmt_misc -t binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
-          sudo update-binfmts --enable qemu-aarch64
-          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
+          # Ubuntu 26.04 起 qemu-user-static 变成虚拟包，静态模拟器放在 qemu-user，
+          # 文件名是 /usr/bin/qemu-aarch64；20-rootfs.sh 会复制 /usr/bin/qemu-aarch64-static
+          sudo ln -sf /usr/bin/qemu-aarch64 /usr/bin/qemu-aarch64-static
+
+          # chroot 里执行 aarch64 的 apt 依赖内核级 binfmt。这里显式注册 aarch64
+          # 处理器并带 F 标记，解释器在宿主机命名空间解析，chroot 内无需再放 qemu。
+          sudo modprobe binfmt_misc 2>/dev/null || true
+          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          if [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+            echo -1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-aarch64 >/dev/null
+          fi
+          magic='\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00'
+          mask='\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+          sudo bash -c "printf ':qemu-aarch64:M::${magic}:${mask}:/usr/bin/qemu-aarch64-static:OCF\n' > /proc/sys/fs/binfmt_misc/register"
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
 
       - name: 检查 debootstrap 是否支持 trixie
         run: |
