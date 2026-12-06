@@ -28,7 +28,7 @@
 | 目录 | 内容 |
 |---|---|
 | `src/` | 原生组件 C 源码：`proloader` `stboot` `properd` `papp` `ppkg` `bootctl` `properos-shell` `properos-setup` `properos-app` |
-| `src/gfx/wl.c` | Wayland 输出后端：应用在 Plasma 里以 xdg-shell + wl_shm 开窗 |
+| `src/gfx/wl.c` | Wayland 输出后端：xdg-shell + wl_shm 开窗，text-input-v3 + wl_keyboard 接系统输入法 |
 | `src/gfx/` | 自绘图形层：SDF 抗锯齿、灰度字形图集、evdev 输入、即时模式控件、软键盘 |
 | `src/ui/` | 图形安装器（四步向导，Ubuntu 风格） |
 | `src/jspk/` | 应用运行时：包读取（目录 / ZIP）、JSON 解析、声明式界面渲染 |

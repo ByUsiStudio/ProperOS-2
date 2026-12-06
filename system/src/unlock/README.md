@@ -22,6 +22,7 @@ gcc -O2 -std=gnu11 -DPROPEROS_WAYLAND \
     proloader_cmd.c \
     ../gfx/gfx.c ../gfx/ui.c ../gfx/input.c ../gfx/wl.c \
     ../gfx/proto/xdg-shell-protocol.c \
+    ../gfx/proto/text-input-unstable-v3-protocol.c \
     ../common/util.c ../common/sha256.c ../common/unlock_record.c \
     -lm -lwayland-client
 ```
@@ -168,9 +169,9 @@ printf '123456\n' | ./proloader --no-gui relock   # 回锁
 
 ## 已知限制
 
-- **图形环境**：Wayland 后端（现有 `gfx/wl.c`）只转发 pointer/touch，
-  不转发物理键盘；Wayland 会话里请使用软键盘/触摸。物理键盘输入在
-  framebuffer/控制台路径与终端模式下生效。
+- **图形环境**：Wayland 后端（`gfx/wl.c`）转发 pointer/touch/keyboard，
+  并通过 text-input-v3 使用 KWin 的系统输入法；framebuffer/控制台路径仍然
+  使用内置软键盘或 evdev 物理键盘。
 - **权限**：挂载 ESP 与写 `/boot/efi` 通常需要 root（或 CAP_SYS_ADMIN）。
 - **vfat 权限**：文件按 0600 创建；vfat 由挂载选项模拟权限，`chmod` 可能
   不生效，但不会因此把写失败误报为成功。
