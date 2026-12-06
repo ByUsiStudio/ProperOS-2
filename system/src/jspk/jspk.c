@@ -1708,7 +1708,8 @@ static void draw_keyboard(app_t *a)
     int kb_h = a->g.h * 38 / 100;
     if (kb_h < 300) kb_h = 300;
     if (kb_h > 420) kb_h = 420;
-    a->kb_h = kb_h;
+    /* 系统输入法由 KWin 显示，应用不再为自带键盘预留底部空间 */
+    a->kb_h = ui_ime_available() ? 0 : kb_h;
 
     char *buf = (char *)var_get(a, a->focus_key, "");
     int cap = (int)sizeof(a->vars[0].val);

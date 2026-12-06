@@ -953,15 +953,31 @@ static void send_special(term_t *t, int code)
 
 int term_kb_height(int h)
 {
+    /* KWin/Wayland 有系统输入法时由合成器显示键盘，终端占满整个窗口。 */
+    if (ui_ime_available()) return 0;
     int kh = h * 46 / 100;
     if (kh < 340) kh = 340;
     if (kh > 520) kh = 520;
     return kh;
 }
 
+static void term_ime_sink(const char *text, size_t len, void *ud)
+{
+    term_send((term_t *)ud, text, len);
+}
+
 int term_keyboard(ui_t *u, term_t *t, int x, int y, int w, int h)
 {
-    if (!u || !t || h < 120) return 0;
+    if (!u || !t) return 0;
+
+    /* 有系统输入法：提交的文本直接写进 PTY；回车/退格/方向键由
+     * wl_keyboard → term_key 处理。 */
+    if (ui_ime_available()) {
+        ui_ime_stream(u, x, y, w, h, term_ime_sink, t);
+        return 1;
+    }
+
+    if (h < 120) return 0;
     int rows = 6;
     int kh = h / rows;
     int kw = w / 10;

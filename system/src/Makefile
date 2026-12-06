@@ -25,7 +25,7 @@ GFXSRC := gfx/gfx.c gfx/ui.c gfx/input.c
 GFXINC := -Igfx
 
 # .jspk 运行时额外带 Wayland 客户端后端（能作为窗口跑在 Plasma Mobile 里）
-JSPK_EXTRA := gfx/wl.c gfx/proto/xdg-shell-protocol.c
+JSPK_EXTRA := gfx/wl.c gfx/proto/xdg-shell-protocol.c gfx/proto/text-input-unstable-v3-protocol.c
 SYSROOT ?= /root/build/rootfs-arm64
 CFLAGS_DYN := $(filter-out -static,$(CFLAGS)) -DPROPEROS_WAYLAND
 ifeq ($(ARCH),arm64)

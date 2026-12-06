@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include "wl.h"
+#include "ui.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include <wayland-client.h>
 
 #include "proto/xdg-shell-client.h"
+#include "proto/text-input-unstable-v3-client.h"
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -35,6 +37,9 @@ struct wlctx {
     struct wl_seat       *seat;
     struct wl_pointer    *ptr;
     struct wl_touch      *touch;
+    struct wl_keyboard   *kb;
+    struct zwp_text_input_manager_v3 *tim;
+    struct zwp_text_input_v3         *ti;
     struct xdg_wm_base   *wm;
     struct wl_surface    *surf;
     struct xdg_surface   *xs;
@@ -51,6 +56,13 @@ struct wlctx {
 
     int    ptr_down;
     int    px, py;      /* pointer 位置（像素） */
+
+    /* text-input-v3：系统输入法状态。光标矩形/周围文本变化时才 commit，
+     * 避免每帧刷协议导致 Maliit 反复重置候选词。 */
+    int    ti_focus;
+    int    ti_enabled;
+    int    ti_sent_len;
+    int    ti_rx, ti_ry, ti_rw, ti_rh;
 };
 
 /* 手势状态机复用的输入上下文 */
@@ -64,6 +76,30 @@ static in_event_t WQ[WQ_MAX];
 static int        wq_n;
 
 static void q_reset(void) { wq_n = 0; }
+
+/* 输入法在 done 之前会发 commit_string / delete_surrounding_text；
+ * 先攒起来，等应用下一次 ui_keyboard/term_keyboard 时一次性消费。 */
+#define IME_TEXT_MAX 1024
+static char ime_text[IME_TEXT_MAX];
+static int  ime_len;
+static int  ime_del_before, ime_del_after;
+
+static void ime_reset(void)
+{
+    ime_len = 0;
+    ime_del_before = ime_del_after = 0;
+}
+
+static void ime_append(const char *s)
+{
+    if (!s) return;
+    size_t n = strlen(s);
+    if ((size_t)ime_len + n >= sizeof(ime_text)) n = sizeof(ime_text) - (size_t)ime_len - 1;
+    if ((int)n <= 0) return;
+    memcpy(ime_text + ime_len, s, n);
+    ime_len += (int)n;
+    ime_text[ime_len] = '\0';
+}
 
 static void q_flush_to(in_event_t *out, int max, int *n)
 {
@@ -270,6 +306,118 @@ static const struct wl_touch_listener touch_listener = {
     .cancel = tch_cancel,
 };
 
+/* ---------------- 物理/虚拟键盘 ---------------- */
+
+static void kb_keymap(void *d, struct wl_keyboard *kb, uint32_t format, int32_t fd,
+                      uint32_t size)
+{
+    (void)d; (void)kb; (void)format; (void)size;
+    if (fd >= 0) close(fd);
+}
+
+static void kb_enter(void *d, struct wl_keyboard *kb, uint32_t serial,
+                     struct wl_surface *s, struct wl_array *keys)
+{
+    (void)kb; (void)serial; (void)keys;
+    struct wlctx *c = d;
+    c->ti_focus = (s == c->surf);
+}
+
+static void kb_leave(void *d, struct wl_keyboard *kb, uint32_t serial,
+                     struct wl_surface *s)
+{
+    (void)kb; (void)serial; (void)s;
+    struct wlctx *c = d;
+    c->ti_focus = 0;
+    c->ti_enabled = 0;
+    ime_reset();
+}
+
+static void kb_key(void *d, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
+                   uint32_t key, uint32_t state)
+{
+    (void)d; (void)kb; (void)serial; (void)time;
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    if (wq_n >= WQ_MAX) return;
+    in_event_t *e = &WQ[wq_n++];
+    memset(e, 0, sizeof(*e));
+    e->kind = IN_KEY;
+    e->key = (int)key;
+    e->ms = in_now_ms();
+}
+
+static void kb_modifiers(void *d, struct wl_keyboard *kb, uint32_t serial,
+                         uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group)
+{
+    (void)d; (void)kb; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
+}
+
+static void kb_repeat_info(void *d, struct wl_keyboard *kb, int32_t rate, int32_t delay)
+{
+    (void)d; (void)kb; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener kb_listener = {
+    .keymap = kb_keymap,
+    .enter = kb_enter,
+    .leave = kb_leave,
+    .key = kb_key,
+    .modifiers = kb_modifiers,
+    .repeat_info = kb_repeat_info,
+};
+
+/* ---------------- 系统输入法（text-input-v3） ---------------- */
+
+static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s)
+{
+    (void)ti;
+    struct wlctx *c = d;
+    c->ti_focus = (s == c->surf);
+}
+
+static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s)
+{
+    (void)ti; (void)s;
+    struct wlctx *c = d;
+    c->ti_focus = 0;
+    c->ti_enabled = 0;
+    ime_reset();
+}
+
+static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
+                       int32_t cursor_begin, int32_t cursor_end)
+{
+    (void)d; (void)ti; (void)text; (void)cursor_begin; (void)cursor_end;
+}
+
+static void ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text)
+{
+    (void)d; (void)ti;
+    ime_append(text);
+}
+
+static void ti_delete(void *d, struct zwp_text_input_v3 *ti,
+                      uint32_t before_length, uint32_t after_length)
+{
+    (void)d; (void)ti;
+    ime_del_before += (int)before_length;
+    ime_del_after += (int)after_length;
+}
+
+static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial)
+{
+    (void)d; (void)ti; (void)serial;
+}
+
+static const struct zwp_text_input_v3_listener ti_listener = {
+    .enter = ti_enter,
+    .leave = ti_leave,
+    .preedit_string = ti_preedit,
+    .commit_string = ti_commit,
+    .delete_surrounding_text = ti_delete,
+    .done = ti_done,
+};
+
 static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps)
 {
     struct wlctx *c = d;
@@ -286,6 +434,13 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps)
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && c->touch) {
         wl_touch_destroy(c->touch);
         c->touch = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !c->kb) {
+        c->kb = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(c->kb, &kb_listener, c);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && c->kb) {
+        wl_keyboard_destroy(c->kb);
+        c->kb = NULL;
     }
 }
 
@@ -312,6 +467,9 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name,
     } else if (!strcmp(iface, wl_seat_interface.name)) {
         c->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
         wl_seat_add_listener(c->seat, &seat_listener, c);
+    } else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) {
+        /* 只用 v1 的 6 个事件；合成器广告 v2 时绑定 v1 仍然合法。 */
+        c->tim = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
     }
 }
 
@@ -389,6 +547,123 @@ static struct wl_display *connect_first(void)
     return NULL;
 }
 
+/* ---------------- 系统输入法对外接口 ---------------- */
+
+static int wl_ime_available_cb(void)
+{
+    return G && G->ti != NULL;
+}
+
+static void wl_ime_send_state(struct wlctx *c, const char *text, int cursor,
+                              int x, int y, int w, int h)
+{
+    if (!c || !c->ti || !c->ti_focus) return;
+
+    int len = text ? (int)strlen(text) : 0;
+    if (!c->ti_enabled) {
+        zwp_text_input_v3_enable(c->ti);
+        c->ti_enabled = 1;
+        c->ti_sent_len = -1;
+    }
+    if (len == c->ti_sent_len && x == c->ti_rx && y == c->ti_ry &&
+        w == c->ti_rw && h == c->ti_rh) {
+        return;
+    }
+
+    zwp_text_input_v3_set_surrounding_text(c->ti, text ? text : "", cursor, cursor);
+    zwp_text_input_v3_set_text_change_cause(c->ti, 1); /* other */
+    zwp_text_input_v3_set_content_type(c->ti, 0, 0);   /* normal text */
+    zwp_text_input_v3_set_cursor_rectangle(c->ti, x, y, w, h);
+    zwp_text_input_v3_commit(c->ti);
+    c->ti_sent_len = len;
+    c->ti_rx = x; c->ti_ry = y; c->ti_rw = w; c->ti_rh = h;
+    wl_display_flush(c->dpy);
+}
+
+/* 删除最后 bytes 个字节，并退到 UTF-8 字符边界 */
+static void ime_truncate(char *buf, int bytes)
+{
+    if (bytes <= 0) return;
+    size_t len = strlen(buf);
+    if ((size_t)bytes >= len) { buf[0] = '\0'; return; }
+    len -= (size_t)bytes;
+    while (len > 0 && ((unsigned char)buf[len] & 0xC0) == 0x80) len--;
+    buf[len] = '\0';
+}
+
+static int wl_ime_text_cb(ui_t *u, int x, int y, int w, int h, char *buf, int cap)
+{
+    struct wlctx *c = G;
+    if (!c || !c->ti || !buf || cap <= 0) return -1;
+
+    int ix = (u && u->ime_w > 0) ? u->ime_x : x;
+    int iy = (u && u->ime_w > 0) ? u->ime_y : y;
+    int iw = (u && u->ime_w > 0) ? u->ime_w : w;
+    int ih = (u && u->ime_w > 0) ? u->ime_h : h;
+    wl_ime_send_state(c, buf, (int)strlen(buf), ix, iy, iw, ih);
+
+    if (ime_del_before > 0) {
+        ime_truncate(buf, ime_del_before);
+        ime_del_before = 0;
+    }
+    ime_del_after = 0;
+
+    if (ime_len > 0) {
+        int l = (int)strlen(buf);
+        int room = cap - 1 - l;
+        if (room > 0) {
+            int n = ime_len < room ? ime_len : room;
+            memcpy(buf + l, ime_text, (size_t)n);
+            buf[l + n] = '\0';
+        }
+        ime_len = 0;
+    }
+
+    int done = u ? u->ime_done : 0;
+    if (u) u->ime_done = 0;
+    return done;
+}
+
+static int wl_ime_stream_cb(ui_t *u, int x, int y, int w, int h,
+                            void (*sink)(const char *text, size_t len, void *ud), void *ud)
+{
+    (void)u;
+    struct wlctx *c = G;
+    if (!c || !c->ti) return -1;
+
+    /* 终端没有可回写的 text buffer：不要发 surrounding_text，
+     * 否则输入法的退格会按字节删掉终端历史输出。 */
+    wl_ime_send_state(c, "", 0, x, y, w, h);
+
+    if (ime_len > 0) {
+        if (sink) sink(ime_text, (size_t)ime_len, ud);
+        ime_len = 0;
+    }
+    ime_del_before = ime_del_after = 0;
+    return 0;
+}
+
+static void wl_ime_hide_cb(void)
+{
+    struct wlctx *c = G;
+    if (!c || !c->ti) return;
+    if (c->ti_enabled) {
+        zwp_text_input_v3_disable(c->ti);
+        zwp_text_input_v3_commit(c->ti);
+        c->ti_enabled = 0;
+    }
+    c->ti_sent_len = -1;
+    ime_reset();
+    wl_display_flush(c->dpy);
+}
+
+static const ui_ime_t wl_ime_ops = {
+    .available = wl_ime_available_cb,
+    .text = wl_ime_text_cb,
+    .stream = wl_ime_stream_cb,
+    .hide = wl_ime_hide_cb,
+};
+
 /* 失败点必须说清是哪一步，否则在设备上只能看到笼统的"初始化失败" */
 #define WFAIL(m) do { fprintf(stderr, "properos-wl: %s\n", (m)); goto fail; } while (0)
 
@@ -413,6 +688,14 @@ int wl_open(gfx_t *g, const char *title)
 
     c->surf = wl_compositor_create_surface(c->comp);
     if (!c->surf) WFAIL("wl_compositor.create_surface 失败");
+
+    /* 有 text-input-v3 就让 KWin 的系统输入法（Maliit / Plasma Keyboard）
+     * 负责软键盘；没有就继续用应用内置键盘。 */
+    if (c->tim && c->seat) {
+        c->ti = zwp_text_input_manager_v3_get_text_input(c->tim, c->seat);
+        if (c->ti) zwp_text_input_v3_add_listener(c->ti, &ti_listener, c);
+    }
+
     c->xs = xdg_wm_base_get_xdg_surface(c->wm, c->surf);
     if (!c->xs) WFAIL("xdg_wm_base.get_xdg_surface 失败");
     xdg_surface_add_listener(c->xs, &xs_listener, c);
@@ -444,6 +727,7 @@ int wl_open(gfx_t *g, const char *title)
     wl_display_flush(c->dpy);
 
     G = c;
+    ui_set_ime(&wl_ime_ops);
 
     /* 手势状态机初始化 */
     memset(&wl_in, 0, sizeof(wl_in));
@@ -498,6 +782,10 @@ void wl_close(gfx_t *g)
     struct wlctx *c = g->wl;
     if (!c) return;
 
+    ui_set_ime(NULL);
+    if (c->ti) zwp_text_input_v3_destroy(c->ti);
+    if (c->tim) zwp_text_input_manager_v3_destroy(c->tim);
+    if (c->kb) wl_keyboard_destroy(c->kb);
     if (c->touch) wl_touch_destroy(c->touch);
     if (c->ptr) wl_pointer_destroy(c->ptr);
     if (c->buf) wl_buffer_destroy(c->buf);

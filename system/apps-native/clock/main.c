@@ -187,8 +187,10 @@ static int draw_alarm(napp_t *a, int *focus)
     }
     if (*focus) {
         int kh = a->H / 3;
-        gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
-        gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        if (!ui_ime_available()) {
+            gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
+            gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        }
         if (ui_keyboard(&a->u, 8, a->H - kh + 16, a->W - 16, kh - 24,
                         g_newalarm, sizeof(g_newalarm))) {
             *focus = 0;

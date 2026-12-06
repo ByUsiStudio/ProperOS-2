@@ -149,8 +149,10 @@ static void draw_threads(napp_t *a, int *page)
     }
     if (g_focus) {
         int kh = a->H / 3;
-        gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
-        gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        if (!ui_ime_available()) {
+            gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
+            gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        }
         if (ui_keyboard(&a->u, 8, a->H - kh + 16, a->W - 16, kh - 24,
                         g_newnum, sizeof(g_newnum))) g_focus = 0;
     }
@@ -191,8 +193,10 @@ static void draw_chat(napp_t *a, int *page)
     if (napp_hit(a, a->W - pad - bw, fy, bw, napp_dp(a, 42))) send_sms();
     if (g_focus == 2) {
         int kh = a->H / 3;
-        gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
-        gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        if (!ui_ime_available()) {
+            gfx_fill_a(&a->g, 0, 0, a->W, a->H, 0x000000, 60);
+            gfx_round(&a->g, 0, a->H - kh, a->W, kh + 20, 20, 0xF2F2F2);
+        }
         if (ui_keyboard(&a->u, 8, a->H - kh + 16, a->W - 16, kh - 24,
                         g_draft, sizeof(g_draft))) g_focus = 0;
     }

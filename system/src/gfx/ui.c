@@ -22,6 +22,24 @@ static int64_t mono_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Wayland 后端在 wl_open 成功后注册；未注册时一律用内置软键盘。 */
+static const ui_ime_t *g_ime;
+
+void ui_set_ime(const ui_ime_t *ops) { g_ime = ops; }
+
+int ui_ime_available(void)
+{
+    return g_ime && g_ime->available && g_ime->available();
+}
+
+int ui_ime_stream(ui_t *u, int x, int y, int w, int h,
+                  void (*sink)(const char *text, size_t len, void *ud), void *ud)
+{
+    if (!u || !ui_ime_available() || !g_ime->stream) return -1;
+    u->ime_called = 1;
+    return g_ime->stream(u, x, y, w, h, sink, ud);
+}
+
 void ui_init(ui_t *u, gfx_t *g)
 {
     memset(u, 0, sizeof(*u));
@@ -87,6 +105,16 @@ void ui_begin(ui_t *u)
 
 void ui_end(ui_t *u)
 {
+    /* 本帧没有输入框再请求键盘（失焦/完成），就通知系统输入法收起。 */
+    if (g_ime && g_ime->hide) {
+        if (u->ime_called) {
+            u->ime_was_called = 1;
+        } else if (u->ime_was_called) {
+            g_ime->hide();
+            u->ime_was_called = 0;
+        }
+    }
+    u->ime_called = 0;
     /* 未消费的点击/长按在帧末丢弃，避免穿透到下一帧 */
     ui_clear(u);
 }
@@ -343,6 +371,10 @@ int ui_input(ui_t *u, int id, int x, int y, int w, int h, char *buf, int cap,
     if (clicked) u->focus = id;
 
     int active = (u->focus == id);
+    if (active) {
+        /* 供 Wayland text-input-v3 的 set_cursor_rectangle 使用 */
+        u->ime_x = x; u->ime_y = y; u->ime_w = w; u->ime_h = h;
+    }
     gfx_round(u->g, x, y, w, h, 14, u->dark ? 0x242A35 : 0xF1F3F8);
     if (active) gfx_round_outline(u->g, x, y, w, h, 14, 2, C_PRIMARY);
     else if (hov) gfx_round_outline(u->g, x, y, w, h, 14, 1, u->dark ? 0x3B4250 : 0xD9DEE8);
@@ -357,9 +389,13 @@ int ui_input(ui_t *u, int id, int x, int y, int w, int h, char *buf, int cap,
     if (active && u->key_pending) {
         int code = u->key_code;
         u->key_pending = 0;
-        if (code == KEY_BACKSPACE) {
+        if (code == KEY_ENTER || code == KEY_KPENTER) {
+            /* 系统输入法的“完成/回车”：由 ui_keyboard 消费并关闭输入框。
+             * 字母、数字和退格继续走下面两条本地编辑路径。 */
+            u->ime_done = 1;
+        } else if (code == KEY_BACKSPACE) {
             buf_backspace(buf);
-        } else if (code != KEY_ENTER && code != KEY_KPENTER) {
+        } else {
             uint32_t ch = ui_key_ascii(code);
             if (ch) {
                 size_t len = strlen(buf);
@@ -454,6 +490,14 @@ static void kb_key(ui_t *u, int x, int y, int w, int h, const char *label, int h
 
 int ui_keyboard(ui_t *u, int x, int y, int w, int h, char *buf, int cap)
 {
+    /* 有 KWin/Wayland 系统输入法就不画自带键盘：Maliit/Plasma Keyboard
+     * 由合成器显示，并负责中文候选、多语言、皮肤与动画。 */
+    if (u && ui_ime_available()) {
+        u->ime_called = 1;
+        int done = g_ime->text ? g_ime->text(u, x, y, w, h, buf, cap) : 0;
+        return done;
+    }
+
     int done = 0;
     int kw = w / 10;
     int kh = h / 4;
