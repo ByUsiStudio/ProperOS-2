@@ -499,6 +499,7 @@ int ui_keyboard(ui_t *u, int x, int y, int w, int h, char *buf, int cap)
     }
 
     int done = 0;
+    if (u) u->ime_done = 0;
     int kw = w / 10;
     int kh = h / 4;
     const char **rows = u->kb_layout == 0 ? (u->kb_shift ? KB_ROWS_UPPER : KB_ROWS_LOWER) : KB_ROWS_NUM;

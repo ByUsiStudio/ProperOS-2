@@ -973,7 +973,11 @@ int term_keyboard(ui_t *u, term_t *t, int x, int y, int w, int h)
     /* 有系统输入法：提交的文本直接写进 PTY；回车/退格/方向键由
      * wl_keyboard → term_key 处理。 */
     if (ui_ime_available()) {
-        ui_ime_stream(u, x, y, w, h, term_ime_sink, t);
+        /* term_kb_height() 在系统输入法下返回 0；给 KWin 一个贴近底部的
+         * 有效光标矩形，避免 0 高度被判为无效。 */
+        int iy = h > 0 ? y : (u->g->h - 48);
+        int ih = h > 0 ? h : 48;
+        ui_ime_stream(u, x, iy, w, ih, term_ime_sink, t);
         return 1;
     }
 
