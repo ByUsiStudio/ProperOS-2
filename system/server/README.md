@@ -271,6 +271,12 @@ curl -sS -X POST http://127.0.0.1:9790/api/v1/unlock/verify \
 
 ### 用户上传应用包（需要登录 + 后台审核）
 
+官网 **`/upload`**（`www.520world.top/upload`）提供可视化上传入口：登录后选择
+`.ppkg` / `.papp`、填写包元数据、查看上传进度与「我的上传」审核状态。
+`yunserverapi.520world.top/upload` 也会 302 到该页面。上传限制由
+`GET /api/v1/config` 的 `upload` 字段返回（`max_bytes`、`extensions`、
+`max_pending`、`review_required`）。
+
 ```bash
 curl -sS -X POST \
   "http://127.0.0.1:9790/api/v1/store/packages/upload?id=notes&version=1.3.0&filename=notes-1.3.0.ppkg&name=Notes&summary=%E8%BD%BB%E9%87%8F%E7%AC%94%E8%AE%B0&author=alice&categories=utility,tools" \

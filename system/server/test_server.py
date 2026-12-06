@@ -430,6 +430,11 @@ class TestHealthAndRouting(unittest.TestCase):
                 self.assertNotIn("管理后台", result.text)
                 self.assertNotIn("csrf", result.text.lower())
 
+    def test_upload_entry_redirects_to_site_upload_page(self) -> None:
+        result = self.client.get("/upload")
+        self.assertEqual(result.status, 302)
+        self.assertEqual(result.header("Location"), SITE + "/upload")
+
     def test_unknown_api_returns_json_404(self) -> None:
         result = self.client.get("/api/v1/unknown")
         self.assertEqual(result.status, 404)
@@ -1309,6 +1314,19 @@ class TestNewFeatures(unittest.TestCase):
         self.assertEqual(blocked.status, 403)
         self.assertEqual(blocked.json()["error"], "device_revoked")
         self.__class__.token = new_token
+
+    def test_upload_config_and_entry(self) -> None:
+        config = self.client.get("/api/v1/config").json()
+        upload = config.get("upload") or {}
+        self.assertTrue(upload.get("enabled"))
+        self.assertIn(".ppkg", upload.get("extensions") or [])
+        self.assertIn(".papp", upload.get("extensions") or [])
+        self.assertGreater(int(upload.get("max_bytes") or 0), 0)
+        self.assertEqual(upload.get("page_url"), SITE + "/upload")
+
+        redirect = self.client.get("/upload")
+        self.assertEqual(redirect.status, 302)
+        self.assertEqual(redirect.header("Location"), SITE + "/upload")
 
     def test_catalog_filter_and_upload_review(self) -> None:
         filtered = self.client.get(

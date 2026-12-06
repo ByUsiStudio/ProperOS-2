@@ -4,8 +4,8 @@
 
     response = admin.handle(request, conn, config)
 
-本模块负责：登录、临时密钥强制改密、注销、仪表盘、用户列表、
-解锁密钥的签发/查看/吊销、应用包目录查看。
+本模块负责：登录、临时密钥强制改密、注销、仪表盘、用户列表、设备管理、
+解锁密钥的签发/查看/吊销、应用包目录、上传审核与审计日志。
 
 安全约定：
 * 会话 Cookie：HttpOnly + SameSite=Lax + Path=/ht_admin（HTTPS 下可加 Secure）。
@@ -111,6 +111,9 @@ tbody tr:hover{background:#F1F8E9}
 .badge.used{background:#DCEDC8;color:#33691E}
 .badge.expired{background:#ECEFF1;color:#455A64}
 .badge.revoked{background:#FFCDD2;color:#B71C1C}
+.badge.pending{background:#FFF3CD;color:#8A6D00}
+.badge.approved{background:#C8E6C9;color:#1B5E20}
+.badge.rejected{background:#FFCDD2;color:#B71C1C}
 input[type=text],input[type=password],input[type=search]{width:100%;padding:.55rem .7rem;border:.0625rem solid #A5D6A7;border-radius:.55rem;background:#fff;color:#1B5E20;font:inherit}
 input:focus{outline:.15rem solid #A5D6A7;outline-offset:.05rem}
 label{display:block;font-size:.85rem;margin:.6rem 0 .25rem;color:#33691E}

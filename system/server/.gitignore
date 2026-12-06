@@ -2,7 +2,9 @@
 properos.db
 properos.db-wal
 properos.db-shm
+properos.db.bak-*
 *.sqlite3
+uploads/
 
 # Python 缓存
 __pycache__/

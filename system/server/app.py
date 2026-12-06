@@ -7,6 +7,10 @@ secrets / json / urllib / threading。
 主要路由：
   GET  /health                                      健康检查（公开）
   *    /api/v1/...                                   JSON 公共 API
+       ├ register / login / me / password / logout
+       ├ unlock/request / unlock/verify
+       ├ devices / unlocks
+       └ store/packages（目录、版本、下载、上传、我的上传）
   *    /ht_admin...                                管理后台（唯一入口）
   其它任何路径                                      302 -> https://www.520world.top
 
@@ -644,6 +648,11 @@ class Handler(BaseHTTPRequestHandler):
             self._dispatch_api(request)
             return
 
+        # 官网的公开上传页；API 域名上也给一个直达入口
+        if path == "/upload":
+            self._redirect(PUBLIC_SITE + "/upload")
+            return
+
         # 除 /ht_admin*、/api/*、/health 之外一律回官网
         self._redirect(PUBLIC_SITE)
 
@@ -855,6 +864,7 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _api_config(self, request: Request, match: Any, head_only: bool) -> None:
+        config = self.server.config
         self._send_json(
             200,
             {
@@ -863,6 +873,14 @@ class Handler(BaseHTTPRequestHandler):
                 "account_url": ACCOUNT_URL,
                 "service": SERVICE,
                 "version": VERSION,
+                "upload": {
+                    "enabled": True,
+                    "max_bytes": config.upload_max_bytes,
+                    "extensions": list(self.server.catalog.ALLOWED_SUFFIXES),
+                    "max_pending": MAX_PENDING_UPLOADS,
+                    "review_required": True,
+                    "page_url": PUBLIC_SITE + "/upload",
+                },
             },
             head_only=head_only,
         )
