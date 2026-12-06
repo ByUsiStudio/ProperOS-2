@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "napp.h"
+#include "wl.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -59,7 +60,7 @@ void napp_close(napp_t *a)
         if (a->render_path) gfx_save_bmp(&a->g, a->render_path);
     } else {
         input_close(&a->in);
-        gfx_console_release();
+        if (!a->g.wl) gfx_console_release();
     }
     gfx_close(&a->g);
 }
@@ -87,7 +88,11 @@ int napp_events(napp_t *a, in_event_t *ev, int max, int timeout_ms)
 
     if (gfx_close_requested(&a->g)) a->closed = 1;
 
-    int n = input_poll(&a->in, ev, max, timeout_ms);
+    /* 在 KWin/Wayland 会话里必须从合成器取输入：Maliit 的键盘事件、
+     * 触摸和窗口本地坐标都由 KWin 转发。直接读 evdev 会和合成器抢设备，
+     * 也收不到系统输入法提交的按键。 */
+    int n = a->g.wl ? wl_poll_events(&a->in, ev, max, timeout_ms)
+                    : input_poll(&a->in, ev, max, timeout_ms);
 
     /* 标题栏返回键或合成器关闭请求都表达成 ESC：应用原本就用
      * ESC 实现「返回上一级 / 首页退出」，无需逐个改状态机。 */

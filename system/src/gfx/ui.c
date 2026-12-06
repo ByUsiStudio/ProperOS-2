@@ -114,6 +114,7 @@ void ui_end(ui_t *u)
             u->ime_was_called = 0;
         }
     }
+    if (!u->ime_called) u->ime_done = 0;
     u->ime_called = 0;
     /* 未消费的点击/长按在帧末丢弃，避免穿透到下一帧 */
     ui_clear(u);
@@ -368,7 +369,10 @@ int ui_input(ui_t *u, int id, int x, int y, int w, int h, char *buf, int cap,
 {
     int hov = ui_hover(u, x, y, w, h);
     int clicked = ui_hit(u, x, y, w, h);
-    if (clicked) u->focus = id;
+    if (clicked) {
+        u->ime_done = 0;   /* 点击输入框时清掉上一次的确认，避免刚点开就被关掉 */
+        u->focus = id;
+    }
 
     int active = (u->focus == id);
     if (active) {

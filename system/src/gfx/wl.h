@@ -2,8 +2,8 @@
  *
  * .jspk 应用既可以独占 framebuffer（无桌面环境时），也可以作为普通
  * Wayland 客户端跑在 Plasma Mobile 里。两种模式共用同一套绘制代码：
- * 这里只负责「把 gfx 的后缓冲送到 wl_surface」以及「把 pointer/touch
- * 变成 in_event_t」。
+ * 这里只负责「把 gfx 的后缓冲送到 wl_surface」以及「把 pointer/touch/
+ * keyboard 与 text-input-v3 事件变成 in_event_t」。
  *
  * 开发者：ByUsi Studio · 北啊呢
  */

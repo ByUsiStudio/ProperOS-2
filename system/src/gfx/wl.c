@@ -82,12 +82,12 @@ static void q_reset(void) { wq_n = 0; }
 #define IME_TEXT_MAX 1024
 static char ime_text[IME_TEXT_MAX];
 static int  ime_len;
-static int  ime_del_before, ime_del_after;
+static int  ime_del_before;
 
 static void ime_reset(void)
 {
     ime_len = 0;
-    ime_del_before = ime_del_after = 0;
+    ime_del_before = 0;
 }
 
 static void ime_append(const char *s)
@@ -318,19 +318,15 @@ static void kb_keymap(void *d, struct wl_keyboard *kb, uint32_t format, int32_t 
 static void kb_enter(void *d, struct wl_keyboard *kb, uint32_t serial,
                      struct wl_surface *s, struct wl_array *keys)
 {
-    (void)kb; (void)serial; (void)keys;
-    struct wlctx *c = d;
-    c->ti_focus = (s == c->surf);
+    (void)d; (void)kb; (void)serial; (void)s; (void)keys;
+    /* 不在这里碰 ti_focus：Maliit 抓取键盘时客户端也会收到 keyboard leave，
+     * 但 text-input 焦点并没有丢，按键盘焦点收起输入法会导致中文输入中断。 */
 }
 
 static void kb_leave(void *d, struct wl_keyboard *kb, uint32_t serial,
                      struct wl_surface *s)
 {
-    (void)kb; (void)serial; (void)s;
-    struct wlctx *c = d;
-    c->ti_focus = 0;
-    c->ti_enabled = 0;
-    ime_reset();
+    (void)d; (void)kb; (void)serial; (void)s;
 }
 
 static void kb_key(void *d, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
@@ -399,9 +395,8 @@ static void ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text)
 static void ti_delete(void *d, struct zwp_text_input_v3 *ti,
                       uint32_t before_length, uint32_t after_length)
 {
-    (void)d; (void)ti;
+    (void)d; (void)ti; (void)after_length;
     ime_del_before += (int)before_length;
-    ime_del_after += (int)after_length;
 }
 
 static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial)
@@ -560,12 +555,14 @@ static void wl_ime_send_state(struct wlctx *c, const char *text, int cursor,
     if (!c || !c->ti || !c->ti_focus) return;
 
     int len = text ? (int)strlen(text) : 0;
+    int just_enabled = 0;
     if (!c->ti_enabled) {
         zwp_text_input_v3_enable(c->ti);
         c->ti_enabled = 1;
         c->ti_sent_len = -1;
+        just_enabled = 1;
     }
-    if (len == c->ti_sent_len && x == c->ti_rx && y == c->ti_ry &&
+    if (!just_enabled && len == c->ti_sent_len && x == c->ti_rx && y == c->ti_ry &&
         w == c->ti_rw && h == c->ti_rh) {
         return;
     }
@@ -606,7 +603,6 @@ static int wl_ime_text_cb(ui_t *u, int x, int y, int w, int h, char *buf, int ca
         ime_truncate(buf, ime_del_before);
         ime_del_before = 0;
     }
-    ime_del_after = 0;
 
     if (ime_len > 0) {
         int l = (int)strlen(buf);
@@ -639,7 +635,7 @@ static int wl_ime_stream_cb(ui_t *u, int x, int y, int w, int h,
         if (sink) sink(ime_text, (size_t)ime_len, ud);
         ime_len = 0;
     }
-    ime_del_before = ime_del_after = 0;
+    ime_del_before = 0;
     return 0;
 }
 
