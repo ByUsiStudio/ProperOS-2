@@ -115,6 +115,9 @@ jobs:
         run: |
           set -euo pipefail
 
+          # 构建脚本生成的 .sha256 里是构建机绝对路径，重算一份只含文件名的版本
+          ( cd system/dist && sha256sum ProperOS-25.0.0-arm64.iso > ProperOS-25.0.0-arm64.iso.sha256 )
+
           files=(
             system/dist/ProperOS-25.0.0-arm64.iso
             system/dist/ProperOS-25.0.0-arm64.iso.sha256
