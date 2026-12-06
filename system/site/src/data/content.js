@@ -42,8 +42,8 @@ export const features = [
     icon: 'desktop',
     size: 'lg',
     title: '真正的 Plasma Mobile 桌面',
-    body: '桌面是 KDE Plasma Mobile 本体：KWin 合成、phoneshell、QuickSettings 与抽屉。无 GPU 时由 llvmpipe 软件渲染；没有 DRM 的环境自动落到自绘的 framebuffer 桌面。',
-    ticks: ['会话由 systemd 拉起，`plasmashellrc` 锁定 phoneshell', '触摸 / 鼠标 / 键盘走 Wayland seat'],
+    body: '桌面是 KDE Plasma Mobile 本体：KWin 合成、mobileshell、QuickSettings 与抽屉。无 GPU 时由 llvmpipe 软件渲染；没有 DRM 的环境自动落到自绘的 framebuffer 桌面。',
+    ticks: ['会话由 systemd 拉起，`plasmashellrc` 锁定 mobileshell', '触摸 / 鼠标 / 键盘走 Wayland seat，输入框使用系统输入法'],
   },
   {
     id: 'terminal',
@@ -76,7 +76,7 @@ export const features = [
     icon: 'layers',
     size: 'md',
     title: 'ppkg 与 apt 双包管理',
-    body: '应用与系统组件同一种格式：`.ppkg` 带 `PKGINFO`、逐文件 SHA-256 与可选签名，卸载走同一套数据库。同时接入 Debian bookworm 源，`.deb` 先转成 `.ppkg` 再安装。',
+    body: '应用与系统组件同一种格式：`.ppkg` 带 `PKGINFO`、逐文件 SHA-256 与可选签名，卸载走同一套数据库。同时接入 Debian trixie 源，`.deb` 先转成 `.ppkg` 再安装。',
     ticks: ['`ppkg build / install / verify / remove`', '`apt install` 可直接用，内核包走三层拦截'],
   },
   {
@@ -98,7 +98,7 @@ export const features = [
 ];
 
 export const layers = [
-  { idx: '01', title: '界面层', body: 'Plasma Mobile（KWin + phoneshell）· properos-shell 兜底 · properos-setup 安装器 · properos-app 应用运行时', tag: 'Qt / Wayland / fbdev' },
+  { idx: '01', title: '界面层', body: 'Plasma Mobile（KWin + mobileshell）· properos-shell 兜底 · properos-setup 安装器 · properos-app 应用运行时', tag: 'Qt / Wayland / fbdev' },
   { idx: '02', title: '系统层', body: 'properd 服务与应用管理（Unix socket，崩溃重启）· papp 沙箱 · ppkg 系统包 · apt 兼容层', tag: 'C · daemon' },
   { idx: '03', title: '运行层', body: 'systemd 单元 · podman（rootful、netavark、overlay、cgroup v2）· 网络与时间同步', tag: 'systemd · OCI' },
   { idx: '04', title: '引导层', body: 'ProLoader 槽选择与校验 · StBoot 数据分区与首启播种 · GRUB 2.06 arm64-efi', tag: 'initramfs' },

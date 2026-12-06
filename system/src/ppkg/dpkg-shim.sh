@@ -35,27 +35,57 @@ if [ ! -x "$REAL" ]; then
     REAL=/usr/bin/dpkg
 fi
 
+# 不能只看 $1：apt 调用 dpkg 时会把 DPkg::Options 和 --status-fd 放在动作前面，
+# 例如
+#   dpkg --force-confdef --force-confold --status-fd 12 --unpack /var/cache/apt/archives/foo.deb
+# 旧实现只匹配第一个参数，结果整条 apt 事务都被原样转给真实 dpkg，
+# .deb 从来没有进过 deb2ppkg/ppkg。这里扫描完整参数表。
 MODE=""
-case "${1:-}" in
-    --unpack)       MODE=unpack;   shift ;;
-    -i|--install)   MODE=install;  shift ;;
-    --*-triggers*)  exec "$REAL" "$@" ;;
-    *)              exec "$REAL" "$@" ;;
-esac
-
 DEBS=""
-FLAGS=""
+PASSTHRU=""
+WANT_VALUE=0
+WANT_RDIR=0
+RECURSIVE_DIR=""
 for a in "$@"; do
+    if [ "$WANT_VALUE" = 1 ]; then
+        PASSTHRU="$PASSTHRU
+$a"
+        WANT_VALUE=0
+        continue
+    fi
+    if [ "$WANT_RDIR" = 1 ]; then
+        RECURSIVE_DIR="$a"
+        WANT_RDIR=0
+        continue
+    fi
     case "$a" in
-        *.deb)      DEBS="$DEBS $a" ;;
-        --force-*|--no-force-*|--triggers|--no-triggers) FLAGS="$FLAGS $a" ;;
-        --*)        : ;;
-        -*)         : ;;
-        *)          : ;;
+        --unpack)       MODE=unpack ;;
+        -i|--install)   MODE=install ;;
+        --recursive)    WANT_RDIR=1 ;;
+        --status-fd|--admindir|--instdir|--root|--log|--status-logger)
+                        PASSTHRU="$PASSTHRU
+$a"
+                        WANT_VALUE=1 ;;
+        *.deb)          DEBS="$DEBS $a" ;;
+        --*)            PASSTHRU="$PASSTHRU
+$a" ;;
+        -*)             PASSTHRU="$PASSTHRU
+$a" ;;
+        *)              : ;;
     esac
 done
 
-[ -n "$DEBS" ] || exec "$REAL" $FLAGS
+# 超大事务 apt 会把 deb 软链到临时目录，用 --recursive 交给 dpkg；
+# 这里展开成具体文件，逐个走 ppkg，避免绕过转换。
+if [ -n "$RECURSIVE_DIR" ]; then
+    for f in "$RECURSIVE_DIR"/*.deb; do
+        [ -e "$f" ] && DEBS="$DEBS $f"
+    done
+fi
+
+# 非安装/解包动作（--configure/--remove/--status/--triggers …）原样转发
+[ -n "$MODE" ] || exec "$REAL" "$@"
+[ -n "$DEBS" ] || exec "$REAL" "$@"
 
 # ---- 第一道闸：内核与引导链 ----
 BLOCKED=0
@@ -78,8 +108,10 @@ done
 
 # ---- 第二道：转换 + 安装 ----
 mkdir -p "$SPOOL"
-# 把 apt 传下来的 --force-* 原样交给 ppkg → 真实 dpkg，保证 conffile 策略不变
-PROPEROS_DPKG_FLAGS=$(printf '%s\n' $FLAGS)
+# --status-fd 与 --force-* 等必须原样转交给 ppkg → dpkg.real：
+# apt 靠 status-fd 跟踪每个包的状态，少传会卡住或误判成功。
+# PASSTHRU 每条一行，ppkg 按行拆成独立参数。
+PROPEROS_DPKG_FLAGS="$PASSTHRU"
 export PROPEROS_DPKG_FLAGS
 
 RC=0

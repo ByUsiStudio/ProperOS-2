@@ -5,7 +5,7 @@ set -euo pipefail
 export KVER="${KVER:-7.3.6}"
 export KERNEL_VERSION="$KVER"
 export KMAJOR="${KMAJOR:-7.3}"
-export DEBIAN_SUITE="${DEBIAN_SUITE:-bookworm}"
+export DEBIAN_SUITE="${DEBIAN_SUITE:-trixie}"
 export DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn/debian}"
 export KERNEL_MIRROR="${KERNEL_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/kernel}"
 export JOBS="${JOBS:-$(nproc)}"

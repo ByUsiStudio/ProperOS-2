@@ -17,9 +17,9 @@ printf '#!/bin/sh\nexit 101\n' > "$ROOT/usr/sbin/policy-rc.d"
 chmod +x "$ROOT/usr/sbin/policy-rc.d"
 
 cat > "$ROOT/etc/apt/sources.list" <<'EOF'
-deb http://mirrors.cloud.tencent.com/debian bookworm main contrib non-free-firmware
-deb http://mirrors.cloud.tencent.com/debian bookworm-updates main contrib non-free-firmware
-deb http://mirrors.cloud.tencent.com/debian-security bookworm-security main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian trixie main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian trixie-updates main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian-security trixie-security main contrib non-free-firmware
 EOF
 
 chroot "$ROOT" /bin/bash -c '
@@ -28,7 +28,7 @@ export LC_ALL=C
 apt-get update || exit 1
 echo "--- 开始安装 plasma-mobile ---"
 apt-get install -y --no-install-recommends \
-    plasma-mobile plasma-workspace-wayland \
+    plasma-mobile plasma-workspace plasma-desktop \
     kwin-wayland kwin-common \
     plasma-nm plasma-pa powerdevil \
     plasma-settings maliit-keyboard milou \
@@ -38,8 +38,7 @@ apt-get install -y --no-install-recommends \
     fonts-noto-cjk fonts-noto-color-emoji fontconfig \
     network-manager dbus-x11 \
     pipewire wireplumber \
-    qtwayland5 qml-module-qtquick-controls2 \
-    kde-config-mobile-networking
+    qt6-wayland qml6-module-qtquick-controls qml6-module-qtquick-layouts
 rc=$?
 echo "--- apt 返回 $rc ---"
 dpkg -l | grep -c "^ii"

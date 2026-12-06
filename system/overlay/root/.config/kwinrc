@@ -17,5 +17,7 @@ NoPlugin=true
 BorderSize=None
 
 [Wayland]
-# 让 KWin 启动时直接带起 Maliit 虚拟键盘
-InputMethod=maliit-keyboard
+# Plasma 6 的 KWin 把 InputMethod 当作桌面文件路径读取（不是命令名）。
+# Debian 13 的 maliit-keyboard 没有自带 .desktop，由 ProperOS overlay 提供。
+VirtualKeyboardEnabled=true
+InputMethod=/usr/share/applications/com.github.maliit.keyboard.desktop

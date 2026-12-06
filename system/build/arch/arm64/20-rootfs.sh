@@ -8,6 +8,7 @@ ARCH=arm64
 export ARCH
 
 MIRROR="${DEBIAN_MIRROR_ARM64:-http://mirrors.cloud.tencent.com/debian}"
+SUITE="${DEBIAN_SUITE_ARM64:-${DEBIAN_SUITE:-trixie}}"
 PKGS="systemd,systemd-sysv,systemd-timesyncd,udev,dbus,sudo,ca-certificates,iproute2,iputils-ping,curl,wget,nano,less,\
 openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,fuse-overlayfs,netavark,aardvark-dns,\
 nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,grub2-common,\
@@ -18,7 +19,7 @@ if [ ! -f "$ROOT/etc/debian_version" ]; then
     log "debootstrap arm64 → $ROOT"
     rm -rf "$ROOT"; mkdir -p "$ROOT"
     debootstrap --variant=minbase --arch=arm64 --foreign --include="$PKGS" \
-        bookworm "$ROOT" "$MIRROR" >"$WORK/debootstrap-arm64.log" 2>&1
+        "$SUITE" "$ROOT" "$MIRROR" >"$WORK/debootstrap-arm64.log" 2>&1
     cp /usr/bin/qemu-aarch64-static "$ROOT/"
     chroot "$ROOT" /debootstrap/debootstrap --second-stage >"$WORK/debootstrap-arm64-second.log" 2>&1
 fi
@@ -42,17 +43,17 @@ if [ ! -x "$ROOT/usr/bin/startplasmamobile" ]; then
     if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
         warn "缺少 aarch64 binfmt，无法在 chroot 里跑 apt；先执行 sudo update-binfmts --import"
     fi
-    log "安装 Plasma Mobile（Debian bookworm）"
+    log "安装 Plasma Mobile（Debian ${SUITE}，Plasma 6 / KWin Wayland）"
     chroot "$ROOT" /bin/bash -c '
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -y --no-install-recommends \
-            plasma-mobile plasma-workspace-wayland kwin-wayland kwin-common \
+            plasma-mobile plasma-workspace plasma-desktop kwin-wayland kwin-common \
             plasma-nm plasma-pa powerdevil plasma-settings maliit-keyboard milou \
             xdg-desktop-portal-kde mesa-utils libgl1-mesa-dri libegl-mesa0 libgbm1 \
             xwayland fonts-noto-cjk fonts-noto-color-emoji fontconfig \
             network-manager dbus-x11 pipewire wireplumber \
-            qtwayland5 qml-module-qtquick-controls2 kde-config-mobile-networking \
+            qt6-wayland qml6-module-qtquick-controls qml6-module-qtquick-layouts \
             kscreen plasma-mobile-tweaks \
             dolphin kate konqueror konsole
     ' >>"$WORK/plasma-arm64.log" 2>&1 || warn "Plasma Mobile 安装失败，见 $WORK/plasma-arm64.log"

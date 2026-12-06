@@ -510,7 +510,7 @@ setup_services() {
     done
 
     # 桌面：安装完成就必须进 Plasma Mobile。properos-session 负责起
-    # startplasma-wayland（KWin + phoneshell）；只有在没有 /dev/dri/card0
+    # startplasmamobile（KWin + mobileshell）；只有在没有 /dev/dri/card0
     # 的机器上它才自己回落到 framebuffer 桌面。
     # 不能启用 properos-shell.service —— 那是无 DRM 时的兜底，直接启用会
     # 抢在会话前面把画面画成 framebuffer 版，看起来就不是 Plasma Mobile 了。

@@ -1,8 +1,12 @@
 #!/bin/sh
-# ProperOS session launcher —— 启动真正的 Plasma Mobile（KWin + phoneshell）
+# ProperOS session launcher —— 启动真正的 Plasma Mobile（KWin + mobileshell）
 #
 # 有 DRM 设备时由 properos-session.service 调起；KWin 起不来（无 GL、权限、
 # 驱动问题）就回落到 framebuffer 版 properos-shell，保证设备永远有可用界面。
+#
+# Plasma 6 使用 org.kde.plasma.mobileshell；旧 Plasma 5 镜像仍然兼容
+# org.kde.plasma.phoneshell。输入法由 KWin 按 kwinrc 的
+# [Wayland] InputMethod 自动拉起（Debian 13 为 Maliit）。
 #
 # 开发者：ByUsi Studio · 北啊呢
 # 邮箱：support@byusistudio.fun
@@ -68,10 +72,11 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=KDE
 export XDG_SESSION_DESKTOP=KDE
 export DESKTOP_SESSION=plasma
-# KDE 应用/服务依赖这三个变量判断自己是否运行在 Plasma 5 会话里；
+# KDE 应用/服务依赖这三个变量判断自己是否运行在 Plasma 会话里；
 # 缺失时部分控件会走「无桌面」分支，表现为界面元素缺失或尺寸异常。
 export KDE_FULL_SESSION=true
-export KDE_SESSION_VERSION=5
+PLASMA_MAJOR="$(plasmashell --version 2>/dev/null | sed -n 's/^plasmashell[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -1)"
+export KDE_SESSION_VERSION="${PLASMA_MAJOR:-6}"
 export KDE_SESSION_UID="$(id -u)"
 # 中文与字体：Qt 需要正确的 locale 才会启用 CJK 字体回退。
 # 只设 LANG，不强制 LC_ALL——locale 缺失时 LC_ALL 会让整个会话报错。
@@ -83,7 +88,13 @@ export QT_QPA_PLATFORMTHEME=KDE
 export QT_QUICK_CONTROLS_MOBILE=1
 export QT_QUICK_CONTROLS_STYLE=org.kde.breeze
 export PLASMA_PLATFORM="${PLASMA_PLATFORM:-phone:handset}"
-export PLASMA_DEFAULT_SHELL=org.kde.plasma.phoneshell
+# Plasma 6 的移动外壳是 mobileshell；Plasma 5 遗留镜像仍用 phoneshell。
+SHELL_ID=""
+for d in org.kde.plasma.mobileshell org.kde.plasma.phoneshell; do
+    if [ -d "/usr/share/plasma/shells/$d" ]; then SHELL_ID="$d"; break; fi
+done
+[ -n "$SHELL_ID" ] || SHELL_ID=org.kde.plasma.mobileshell
+export PLASMA_DEFAULT_SHELL="$SHELL_ID"
 export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-1}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
 
@@ -109,18 +120,28 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2
     eval "$(dbus-launch --sh-syntax)"
 fi
 
-LOCK=""
-[ "${PROPEROS_SESSION_LOCK:-0}" = "1" ] && LOCK="--lockscreen"
-
 # plasmashell 实际加载哪个 shell 由 plasmashellrc 决定；环境变量
 # PLASMA_DEFAULT_SHELL 只在部分版本生效。Debian 的默认是 org.kde.plasma.nano
-# （嵌入式空白 shell，什么都不画，看起来就是黑屏），必须显式写成 phoneshell。
+# （嵌入式空白 shell，什么都不画，看起来就是黑屏），必须显式写成移动外壳。
 HOME_DIR="${HOME:-/root}"
 mkdir -p "$HOME_DIR/.config"
-if ! grep -qs "org.kde.plasma.phoneshell" "$HOME_DIR/.config/plasmashellrc"; then
-    printf '[Shell]\nShell=org.kde.plasma.phoneshell\nShellPackage=org.kde.plasma.phoneshell\n' \
+if ! grep -qs "Shell=$SHELL_ID" "$HOME_DIR/.config/plasmashellrc"; then
+    printf '[Shell]\nShell=%s\nShellPackage=%s\n' "$SHELL_ID" "$SHELL_ID" \
         > "$HOME_DIR/.config/plasmashellrc"
 fi
+
+# Plasma 6 的 startplasmamobile 会先应用移动端默认配置（含 kwinrc 输入法），
+# 再拉起 startplasma-wayland；旧镜像没有它时退回 startplasma-wayland。
+# 不再向 startplasma-wayland 传 --inputmethod：输入法由 KWin 读取
+# kwinrc 的 [Wayland] InputMethod 启动。
+if [ -x /usr/bin/startplasmamobile ]; then
+    /usr/bin/startplasmamobile &
+elif [ -x /usr/bin/startplasma-wayland ]; then
+    /usr/bin/startplasma-wayland &
+else
+    start_shell "系统里没有 startplasmamobile / startplasma-wayland"
+fi
+SPID=$!
 
 # ---- 运行时看门狗（真机上的意外情况）----
 # 上面已经按驱动把虚拟 GPU 排除掉了，这里兜的是真机上的少数异常：
@@ -136,11 +157,6 @@ drm_is_on() {
     return 1
 }
 
-# 注意：不传 --exit-with-session=<script>，Plasma 5.27 里那个脚本路径是 Plasma 6
-# 的布局（Debian 包中不存在），传了会让会话一启动就退出。
-/usr/bin/startplasma-wayland --xwayland $LOCK --inputmethod maliit-keyboard &
-SPID=$!
-
 # 真机上 KWin 初始化通常 1-10 秒。PROPEROS_PLASMA_TIMEOUT 可覆盖。
 READY_TIMEOUT="${PROPEROS_PLASMA_TIMEOUT:-240}"
 KOK=0
@@ -148,7 +164,8 @@ i=0
 while [ "$i" -lt "$READY_TIMEOUT" ]; do
     sleep 1
     i=$((i + 1))
-    kill -0 "$SPID" 2>/dev/null || break
+    # startplasma 在 systemd 模式下可能先退出，KWin 还在就没失败
+    kill -0 "$SPID" 2>/dev/null || pgrep -x kwin_wayland >/dev/null 2>&1 || break
     if pgrep -x kwin_wayland >/dev/null 2>&1; then
         KOK=1
         break
@@ -167,11 +184,17 @@ drm_is_on || start_shell "KWin 没能点亮显示输出"
 i=0
 while [ "$i" -lt 120 ]; do
     pgrep -x plasmashell >/dev/null 2>&1 && break
-    kill -0 "$SPID" 2>/dev/null || break
+    kill -0 "$SPID" 2>/dev/null || pgrep -x kwin_wayland >/dev/null 2>&1 || break
     sleep 1
     i=$((i + 1))
 done
 pgrep -x plasmashell >/dev/null 2>&1 || start_shell "plasmashell 未能在 120 秒内出现"
 
 echo "properos-session: Plasma Mobile 已接管显示" >&2
-wait "$SPID"
+# startplasma 在 systemd 模式下可能先退出；只要 KWin/plasmashell 还活着，
+# 本服务就必须保持运行，避免 systemd 反复重启会话。
+while kill -0 "$SPID" 2>/dev/null ||
+      pgrep -x kwin_wayland >/dev/null 2>&1 ||
+      pgrep -x plasmashell >/dev/null 2>&1; do
+    sleep 2
+done
