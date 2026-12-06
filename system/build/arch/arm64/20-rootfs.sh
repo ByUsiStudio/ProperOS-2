@@ -13,7 +13,7 @@ PKGS="systemd,systemd-sysv,systemd-timesyncd,udev,dbus,sudo,ca-certificates,ipro
 openssh-server,podman,buildah,skopeo,uidmap,slirp4netns,fuse-overlayfs,netavark,aardvark-dns,\
 nftables,iptables,busybox-static,parted,dosfstools,e2fsprogs,grub-efi-arm64-bin,grub2-common,\
 console-setup,kbd,locales,tzdata,file,rsync,psmisc,procps,kmod,util-linux,tar,gzip,xz-utils,zstd,whiptail,\
-libwayland-dev,libc6-dev,linux-libc-dev"
+libwayland-dev,libc6-dev,linux-libc-dev,gdisk"
 
 # 旧 rootfs 不能原地跨版本升级到 Plasma 6：那会把 glibc/Qt/KDE 混在一起。
 # 发现 suite 不一致时直接报错，要求删掉 rootfs 重新 debootstrap。
