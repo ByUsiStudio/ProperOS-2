@@ -56,12 +56,14 @@ KWin 会读取 `~/.config/kwinrc` 的 `[Wayland] InputMethod`，拉起
 | 场景 | 路径 |
 |---|---|
 | 有 GPU（真机） | KWin → GBM/EGL → 厂商驱动 |
-| 无 GPU（QEMU virtio-gpu、软件渲染） | KWin → `kms_swrast`（llvmpipe），`LIBGL_ALWAYS_SOFTWARE=1` |
+| 无 GPU（QEMU virtio-gpu、软件渲染） | KWin → `kms_swrast`（llvmpipe），不设 `LIBGL_ALWAYS_SOFTWARE` |
 | 触摸 | KWin 的 libinput，边缘手势由 KWin 的 touch edges 配置 |
 | 鼠标/数位板 | KWin 按指针处理，`virtio-tablet` 在 QEMU 里可直接点 |
 
-`properos-session` 会读 `/sys/class/drm/card0/device/vendor`：识别到 virtio-gpu（`0x1af4`）
-或 bochs（`0x1234`）就强制软件渲染，因为这两类虚拟 GPU 没有可用的 GL 驱动。
+`properos-session` 会读 `/sys/class/drm/card0/device/uevent` 识别 virtio-gpu / qxl /
+bochs 等虚拟 GPU。它们同样**先启动 KWin/Wayland**；只有 KWin 在超时内仍点不亮
+输出时才回落到 framebuffer 桌面。虚拟 GPU 的超时更短（默认 90s 启动 + 10s 点屏），
+避免 QEMU 里长时间黑屏。
 
 ### 1.4 系统应用怎么进抽屉
 
@@ -83,7 +85,9 @@ X-ProperOS-Package=properos-app-settings
 （`src/gfx/wl.c`：xdg-shell + wl_shm + text-input-v3 + wl_keyboard），申请全屏
 toplevel，KWin 负责把它放到前台。输入框获得焦点时会向 KWin 提交
 `enable` 与光标矩形，KWin 再拉起 Maliit；中文候选、多语言、皮肤和动画都由
-系统输入法负责。只有没有 Wayland 的 framebuffer 路径才回退到应用内置键盘。
+系统输入法负责。原生 C 应用共用 `apps-native/common/napp.c`，在 Wayland 下
+同样改用 `wl_poll_events()` 从 KWin 取触摸/鼠标/键盘，不再直接读 evdev。
+只有没有 Wayland 的 framebuffer 路径才回退到应用内置键盘。
 没有 Wayland 时退回 `/dev/fb0` 直绘，所以同一份二进制在安装器环境、救援模式、
 桌面会话里都能跑。
 
