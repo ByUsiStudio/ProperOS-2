@@ -1,6 +1,6 @@
 # 10 · apt 与 Debian 兼容层
 
-ProperOS 25.0.0 的软件来源是 **Debian bookworm**。系统里保留了完整的 `apt` / `dpkg`，
+ProperOS 25.0.0 的软件来源是 **Debian trixie**。系统里保留了完整的 `apt` / `dpkg`，
 但所有 `.deb` 在落地前都要经过一层转换：**deb → .ppkg → 安装**。
 目的有三个：
 
@@ -16,9 +16,9 @@ ProperOS 25.0.0 的软件来源是 **Debian bookworm**。系统里保留了完�
 `/etc/apt/sources.list`：
 
 ```
-deb http://mirrors.cloud.tencent.com/debian bookworm main contrib non-free-firmware
-deb http://mirrors.cloud.tencent.com/debian bookworm-updates main contrib non-free-firmware
-deb http://mirrors.cloud.tencent.com/debian-security bookworm-security main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian trixie main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian trixie-updates main contrib non-free-firmware
+deb http://mirrors.cloud.tencent.com/debian-security trixie-security main contrib non-free-firmware
 ```
 
 换源直接改这个文件，也可以用 `properos-mirror`（见 §6）一键切到国内镜像。
@@ -125,7 +125,23 @@ apt 所有对 dpkg 的调用都会走这个脚本。它只接管两种子命令�
 |---|---|
 | `--unpack` | 收集 `.deb` → 查黑名单 → `deb2ppkg` → `ppkg install --unpack-only` |
 | `-i` / `--install` | 同上，但走 `ppkg install`（完整安装） |
-| 其它（`--configure` `--status` `--remove` `--print-avail` …） | 原样转给 `/usr/bin/dpkg` |
+| 其它（`--configure` `--status` `--remove` `--print-avail` …） | 原样转给 `/usr/bin/dpkg.real` |
+
+**动作不一定在第一个参数。** apt 实际调用形如：
+
+```
+dpkg --force-confdef --force-confold --status-fd 12 --unpack /var/cache/apt/archives/foo.deb
+```
+
+`DPkg::Options` 和 `--status-fd` 都排在 `--unpack` 前面。旧版 shim 只检查 `$1`，
+于是所有 apt 事务都被当成「其它子命令」原样转给真实 dpkg，`.deb` 从未进入
+`deb2ppkg`。现在 shim 扫描完整参数表：
+
+1. 在任意位置识别 `--unpack` / `-i` / `--install`；
+2. 收集所有 `.deb`，并展开 `--recursive <临时目录>` 里的软链；
+3. 把 `--status-fd`、`--force-*`、`--auto-deconfigure` 等原样经
+   `PROPEROS_DPKG_FLAGS` 交给 `ppkg → dpkg.real`，保证 apt 仍能收到状态；
+4. 只有 `--configure` / `--remove` 等非安装动作才直接转发。
 
 `--unpack` 之后 apt 还会调 `dpkg --configure`，这一步直接转发——解包和配置
 本来就是两个阶段，shim 只替换「解包」这一段。

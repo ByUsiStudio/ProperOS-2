@@ -1,12 +1,12 @@
 # 09 · 桌面（Plasma Mobile）与应用运行时
 
 ProperOS 25.0.0 的桌面是 **KDE Plasma Mobile** 本体，不是照着它重写的仿制品。
-系统里装的是 Debian bookworm 的 `plasma-mobile 5.27.2`，会话、窗口管理、状态栏、
-通知、锁屏、输入法全部由 KDE 的组件提供。
+系统里装的是 Debian trixie 的 `plasma-mobile 6.3.x`（Plasma 6），会话、窗口管理、
+状态栏、通知、锁屏、输入法全部由 KDE 的组件提供。
 
 | 组成 | 实现 |
 |---|---|
-| 桌面外壳 | Plasma Mobile 5.27：`org.kde.plasma.phoneshell` + KWin Wayland |
+| 桌面外壳 | Plasma Mobile 6.3：`org.kde.plasma.mobileshell` + KWin Wayland |
 | 应用运行时 | `properos-app`，在会话里作为普通 Wayland 客户端开全屏窗口 |
 | 系统应用 | `apps/*` 声明式 JSON → `.ppkg`，装到 `/opt/properos/apps` 并注册进应用抽屉 |
 | 兜底桌面 | `properos-shell`（framebuffer 直绘），仅在没有 DRM 设备时启动 |
@@ -19,17 +19,17 @@ ProperOS 25.0.0 的桌面是 **KDE Plasma Mobile** 本体，不是照着它重�
 
 | 包 | 作用 |
 |---|---|
-| `plasma-mobile` | 手机形态的 shell（`org.kde.plasma.phoneshell`）、设置、状态栏 |
-| `plasma-workspace-wayland` | `startplasma-wayland`、`plasma_session` |
+| `plasma-mobile` | 手机形态的 shell（`org.kde.plasma.mobileshell`）、设置、状态栏 |
+| `plasma-workspace` | Plasma 6 的 `startplasma-wayland`、`plasma_session` |
 | `kwin-wayland` | 合成器：DRM/KMS 输出、触摸与指针、窗口管理 |
 | `plasma-nm` / `plasma-pa` / `powerdevil` | 网络、音量、电源与亮度 |
-| `maliit-keyboard` | 虚拟键盘（触摸输入必需） |
+| `maliit-keyboard` | 虚拟键盘（KWin 通过 text-input-v3 调起，支持中文候选） |
 | `xdg-desktop-portal-kde` | 应用的文件选择、截图等 portal |
 | `milou` | 应用启动器搜索 |
 | `fonts-noto-cjk` | 中文显示（Plasma 走 fontconfig，不吃内置图集） |
 
 装完后 `/usr/share/wayland-sessions/plasma-mobile.desktop` 就是标准会话入口，
-`startplasmamobile` 会设好 `PLASMA_PLATFORM=phone:handset` 与 phoneshell 再拉起 KWin。
+`startplasmamobile` 会设好 `PLASMA_PLATFORM=phone:handset` 与 mobileshell 再拉起 KWin。
 
 ### 1.2 启动链
 
@@ -37,10 +37,15 @@ ProperOS 25.0.0 的桌面是 **KDE Plasma Mobile** 本体，不是照着它重�
 systemd (multi-user)
   └─ properos-session.service        Type=simple, PAMName=login, TTYPath=/dev/tty1
        └─ /usr/bin/properos-session  设环境变量（软件渲染、XDG_RUNTIME_DIR、dbus）
-            └─ startplasma-wayland --xwayland --inputmethod maliit-keyboard
-                 └─ kwin_wayland      拿走 DRM master，接管屏幕与触摸
-                      └─ plasmashell  加载 org.kde.plasma.phoneshell
+            └─ startplasmamobile     应用移动端默认配置后拉起会话
+                 └─ startplasma-wayland
+                      └─ kwin_wayland      拿走 DRM master，接管屏幕与触摸
+                           └─ plasmashell  加载 org.kde.plasma.mobileshell
 ```
+
+KWin 会读取 `~/.config/kwinrc` 的 `[Wayland] InputMethod`，拉起
+`/usr/share/applications/com.github.maliit.keyboard.desktop`（Maliit）。
+原生应用通过 Wayland `zwp_text_input_v3` 请求系统输入法，不再自绘 ASCII 软键盘。
 
 服务只在 `/dev/dri/card0` 存在时启动（`ConditionPathExists`）。
 没有 DRM 的设备（老式 framebuffer、部分开发板）会自动落到 `properos-shell`，
@@ -75,7 +80,10 @@ X-ProperOS-Package=properos-app-settings
 ```
 
 `properos-app` 检测到 `WAYLAND_DISPLAY` 就把自己当成 Wayland 客户端
-（`src/gfx/wl.c`：xdg-shell + wl_shm），申请全屏 toplevel，KWin 负责把它放到前台。
+（`src/gfx/wl.c`：xdg-shell + wl_shm + text-input-v3 + wl_keyboard），申请全屏
+toplevel，KWin 负责把它放到前台。输入框获得焦点时会向 KWin 提交
+`enable` 与光标矩形，KWin 再拉起 Maliit；中文候选、多语言、皮肤和动画都由
+系统输入法负责。只有没有 Wayland 的 framebuffer 路径才回退到应用内置键盘。
 没有 Wayland 时退回 `/dev/fb0` 直绘，所以同一份二进制在安装器环境、救援模式、
 桌面会话里都能跑。
 

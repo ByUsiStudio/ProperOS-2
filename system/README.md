@@ -1,6 +1,6 @@
 # ProperOS 25.0.0 Mobile
 
-面向手机的 Linux 发行版：**ARM64** 为主。自研引导链（ProLoader / StBoot）、应用沙箱（papp）、系统包管理（ppkg）、服务管理器（properd）、**图形安装器**与 **KDE Plasma Mobile 桌面**（`.ppkg` 应用），全部随源码提供。安装器直接渲染到 framebuffer，不依赖 X11 / Wayland / GPU 用户态；桌面是 Plasma Mobile 本体（KWin + phoneshell），无 GPU 时用 llvmpipe 软件渲染。
+面向手机的 Linux 发行版：**ARM64** 为主。自研引导链（ProLoader / StBoot）、应用沙箱（papp）、系统包管理（ppkg）、服务管理器（properd）、**图形安装器**与 **KDE Plasma Mobile 桌面**（`.ppkg` 应用），全部随源码提供。安装器直接渲染到 framebuffer，不依赖 X11 / Wayland / GPU 用户态；桌面是 Plasma Mobile 本体（KWin + mobileshell），无 GPU 时用 llvmpipe 软件渲染。
 
 - 开发者：**ByUsi Studio · 北啊呢**
 - 应用包名前缀：`miao.byusistudio.***`
@@ -70,7 +70,7 @@ python3 -m http.server 8848
 
 ```text
   ┌─ 界面层 ───────────────────────────────────────────────
-  │  桌面    Plasma Mobile（KDE phoneshell + KWin Wayland）
+  │  桌面    Plasma Mobile（KDE mobileshell + KWin Wayland）
   │  兜底    properos-shell（framebuffer 直绘，无 DRM 时接管）
   │  安装器  properos-setup（四步图形向导，与桌面共用 gfx 层）
   │  应用    properos-app（ppkg 应用包；会话里是 Wayland 窗口）
@@ -78,7 +78,7 @@ python3 -m http.server 8848
   │  properd  服务/应用管理器（Unix socket，崩溃重启）
   │  papp     应用包 .papp：安装、沙箱运行（namespace + 降权）
   │  ppkg     系统包 .ppkg：SHA-256 + 可选 Ed25519 签名
-  │  apt      Debian bookworm 源；.deb → .ppkg → 安装
+  │  apt      Debian trixie 源；.deb → .ppkg → 安装
   ├─ 运行层 ───────────────────────────────────────────────
   │  systemd + podman（rootful、netavark、overlay、cgroup v2）
   ├─ 引导层 ───────────────────────────────────────────────
@@ -97,7 +97,7 @@ python3 -m http.server 8848
 | system.myu / core.myu | `properd` + systemd 单元 |
 | ppkg 系统包 | `src/ppkg`：`.ppkg` 格式，哈希 + 签名 + 依赖检查 |
 | 应用包 | `.ppkg`（`ppkg-app.py build`）：payload 是 `manifest.json` + 界面 JSON，装到 `/opt/properos/apps`；在 Plasma 里是 Wayland 窗口 |
-| 包管理 | `apt`（Debian bookworm 源）+ `ppkg`；`.deb` 先转 `.ppkg` 再装，内核包三层拦截 |
+| 包管理 | `apt`（Debian trixie 源）+ `ppkg`；`.deb` 先转 `.ppkg` 再装，内核包三层拦截 |
 | codeProcessor（脚本执行器） | `papp` 沙箱运行器 + `.papp` 应用包 |
 | Termux 终端 | 终端应用：openpty + 登录 shell，VT100 解析、256 色、回看与触摸键盘 |
 

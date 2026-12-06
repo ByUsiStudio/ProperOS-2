@@ -25,5 +25,5 @@ ProperOS 25.0.0 Mobile
 https://mirrors.tuna.tsinghua.edu.cn/kernel/v7.x/ 获取，
 配置文件见 kernel/properos_2.5_arm64_defconfig 与 kernel/properos_2.5_defconfig。
 
-用户空间基于 Debian bookworm（各软件包遵循其自身许可）。
+用户空间基于 Debian trixie（各软件包遵循其自身许可）。
 字体图集由 Noto Sans CJK（SIL OFL 1.1）与 DejaVu（Bitstream Vera 许可）烘焙。
