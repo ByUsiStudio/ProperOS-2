@@ -6,6 +6,12 @@
 
 ---
 
+> 软件设计方案
+
+- [**ProKmg**](/design-proposal/ProKmg.md)
+
+---
+
 系统源码、Linux 内核源码、
 应用源码、官网工程、构建脚本、安装器、overlay、文档、内核产物一次性齐全。
 
