@@ -17,6 +17,7 @@
 6. **单一入口不变量**：新增子命令与选项必须走 `resolve_target()`。
 7. **输出通道分离**：数据走 stdout，诊断/统计走 stderr。
 8. **规范与示例一致**：示例不得豁免规范刚立的规则；示例必须能暴露而非掩盖失效。
+9. **匹配字段按进程类型选择**：ELF 用 `exe`，脚本启动器用 `cmdline`（不锚定）——`exe` 对 `#!/bin/sh` 脚本指向解释器，一刀切会恒零匹配。
 
 **命名说明**：`ProKmg` = **Pro**perOS **K**ill **M**anager。文档与帮助首次出现展开为 "ProKmg（ProperOS Kill Manager）"。
 
@@ -124,12 +125,22 @@ wait 专用：
 ```
 
 **匹配语义细则**：
-- `--match-field` 决定匹配对象：`cmdline`（NUL→空格 整串）、`comm`（短名，内核截断至 15 字符，`--verbose` 时提示）、`exe`（`/proc/<pid>/exe` 解析路径，保留 `" (deleted)"` 后缀，按原样匹配）。
+- `--match-field` 决定匹配对象：
+  - `cmdline`：`/proc/<pid>/cmdline` 的 NUL→空格整串。**对脚本进程，argv[0] 是解释器、脚本路径在 argv[1]**（如 `/bin/sh /usr/bin/startplasma-wayland`），因此匹配脚本路径通常需要 `--unanchored` + 路径子串。
+  - `comm`：`/proc/<pid>/comm` 短名，**内核截断至 15 字符**（`startplasmamobile` 17 字符会变 `startplasmamobi`）；**对脚本进程，comm 是脚本名而非解释器名**（如 `t.sh`）。`--verbose` 时提示截断。
+  - `exe`：`/proc/<pid>/exe` 解析路径，保留 `" (deleted)"` 后缀。**对 `#!/bin/sh` 脚本，exe 指向解释器**（如 `/usr/bin/dash`），不是脚本本身——用 `exe` 匹配脚本路径恒零匹配。
 - **默认锚定**：编译为 `^(?:<re>)`；`--unanchored` 关闭。示例中的 `^` 与默认锚定叠加幂等。
 - POSIX ERE；`--match` 与所有 `--exclude-match` / `--exclude-file` 规则在 CLI 层一次性编译，任一非法 → 退出 2。
 - 正则对象贯穿 `kill`/`wait` 全流程，重扫复用同一对象。
 - `--json` 与 `--count` 互斥（同给 → 2）；`--verbose` 可与两者共存，只写 stderr。
-- **匹配字段选择指导**：需要精确识别可执行文件时用 `--match-field exe`（内核解析的真实路径，与 `argv[0]` 写法无关）；仅在明确知道 `argv[0]` 形态时用 `cmdline`，且必须考虑默认锚定对裸名的影响。
+- **字段选择指导（按进程类型）**：
+
+| 进程类型 | 推荐字段 | 写法 | 理由 |
+|---|---|---|---|
+| 真 ELF（如 `kwin_wayland`） | `exe` | `^/usr/bin/kwin_wayland$`（锚定） | 内核映像路径，与 `argv[0]` 无关 |
+| 脚本启动器（如 `startplasmamobile`） | `cmdline` | `--unanchored --match '/usr/bin/startplasmamobile'` | exe 指向解释器；脚本路径在 argv[1] |
+| 明确知道 `argv[0]` 形态 | `cmdline` | 视形态决定锚定 | 需自行考虑默认锚定影响 |
+| 短名兼容旧脚本 | `comm` | 注意 15 字符截断与脚本名为 comm | 迁移用，不推荐新代码 |
 
 ## 六、核心流程
 
@@ -226,6 +237,8 @@ fn read_exe(pid: u32) -> Option<String> {
 }
 ```
 
+> **`exe` 的语义边界**：`read_exe` 返回的是内核实际加载的映像。对 `#!/bin/sh` 脚本，这是解释器（`/usr/bin/dash`），不是脚本路径。因此 `--match-field exe` **只对 ELF 有效**；匹配脚本启动器必须用 `cmdline`（不锚定）。这是字段选择指导（§五）的根据，也是 §九 示例按进程类型分流的原因。
+
 ### 7.2 按字段匹配
 
 ```rust
@@ -308,25 +321,30 @@ JSON schema 固定：`matched[]`、`count`、`stats{scanned,unreadable,matched}`
 10. **`sent` 集合**：轮询阶段不重复对同一 key 发信号。
 11. **输出通道分离**：`--verbose` 只写 stderr，不污染 stdout。
 12. **`--json` 与 `--count` 互斥**：同给 → 2。
-13. **示例不豁免规范**：示例必须让零匹配（3）和残留（1）可区分，日志带 `$?`；精确识别可执行文件一律用 `--match-field exe` + 完整路径 + `$`。
+13. **示例不豁免规范**：示例必须让零匹配（3）和残留（1）可区分，日志带 `$?`。
+14. **字段按进程类型选择**：ELF 用 `exe` + 锚定；脚本启动器用 `cmdline` + `--unanchored`。示例不得对脚本启动器用 `exe`。
 
 ## 九、调用方集成示例
 
-> **示例设计约束**：不滥用 `--allow-empty`（保留退出码 3 的可见性）；精确识别可执行文件用 `--match-field exe` + 完整路径 + `$`，对 `argv[0]` 写法免疫；日志带 `$?`，能区分 `0/1/2/3`。
+> **示例设计约束**：
+> 1. 不滥用 `--allow-empty`，按 rc 分支处理，日志带 `$?`，让 0/1/2/3 可区分。
+> 2. **按进程类型分流**：`startplasmamobile` / `startplasma-wayland` 是 `#!/bin/sh` 脚本，用 `--unanchored --match-field cmdline` 匹配脚本路径；`kwin_wayland` 是 ELF，用 `--match-field exe` + 完整路径 + `$`。
+> 3. 兜底 `pkill -f` 同样按类型写：脚本用不锚定的子串，ELF 用全路径锚定。
 
 ```sh
 cleanup_session() {
     if ! command -v prokmg >/dev/null 2>&1; then
-        pkill -f '^/usr/bin/startplasmamobile' 2>/dev/null || true
-        pkill -f '^startplasma-wayland'        2>/dev/null || true
-        pkill -f '^kwin_wayland'               2>/dev/null || true
+        # 脚本启动器：cmdline 为 /bin/sh /usr/bin/<script>，必须不锚定、匹配路径子串
+        pkill -f 'startplasmamobile' 2>/dev/null || true
+        pkill -f 'startplasma-wayland' 2>/dev/null || true
+        # ELF：可锚定全路径
+        pkill -f '^/usr/bin/kwin_wayland' 2>/dev/null || true
         return
     fi
 
-    # 统一 --match-field exe + 完整路径 + $ 结尾：/proc/<pid>/exe 是内核解析路径，
-    # 与 argv[0] 怎么写无关，避免默认锚定下"裸名 vs 全路径"的零匹配陷阱。
-    for pat in '^/usr/bin/startplasmamobile$' '^/usr/bin/startplasma-wayland$'; do
-        prokmg kill --match-field exe --match "$pat" --tree --timeout 5
+    # 脚本启动器：exe 指向解释器（dash/sh），必须走 cmdline 且不锚定
+    for pat in '/usr/bin/startplasmamobile' '/usr/bin/startplasma-wayland'; do
+        prokmg kill --unanchored --match-field cmdline --match "$pat" --tree --timeout 5
         rc=$?
         case "$rc" in
             0) ;;
@@ -335,6 +353,7 @@ cleanup_session() {
         esac
     done
 
+    # ELF：exe 精确匹配最可靠
     prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' \
         --tree --timeout 5 --signal KILL
     rc=$?
@@ -348,6 +367,7 @@ cleanup_session() {
 start_shell() {
     cleanup_session
     if command -v prokmg >/dev/null 2>&1; then
+        # 等 KWin 真正退出：ELF 用 exe
         prokmg wait --match-field exe --match '^/usr/bin/kwin_wayland$' --timeout 10
         rc=$?
         case "$rc" in
@@ -363,15 +383,15 @@ start_shell() {
 其他用法：
 
 ```sh
-# 只数数量，脚本断言（--count 不改变退出码，零匹配仍为 3，故显式 --allow-empty）
-[ "$(prokmg list --match-field exe --match '^/usr/bin/kwin_wayland$' --count --allow-empty)" -eq 0 ] \
-    || log "残留"
+# 脚本启动器诊断：先看真实命中（cmdline 不锚定）
+prokmg list --unanchored --match-field cmdline --match '/usr/bin/startplasma-wayland' --json --verbose
 
-# 诊断：统计走 stderr，JSON 走 stdout，互不干扰
-prokmg list --match-field exe --match '^/usr/bin/kwin_wayland$' --json --verbose 2>/dev/null | jq .count
+# ELF 诊断：exe 锚定
+prokmg list --match-field exe --match '^/usr/bin/kwin_wayland$' --count
 
-# 仅当明确 argv[0] 形态时才用 cmdline；裸名必须配合 --unanchored，否则默认锚定下可能零匹配
-prokmg list --unanchored --match 'kwin_wayland'
+# 误用回归：对脚本用 exe 恒零匹配——这是可预期的，不是 bug
+prokmg list --match-field exe --match '^/usr/bin/startplasma-wayland$' --count
+# 输出 0；改用 cmdline 不锚定才能命中
 
 # 排除规则集中管理
 prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' --exclude-file /etc/prokmg/protect.re
@@ -417,8 +437,11 @@ cargo build --release --target aarch64-unknown-linux-musl
 | 单元 | `--exclude-file` 含空行/`#` | 正确跳过 |
 | 单元 | 树遍历 PPID 环 | 不死循环 |
 | 单元 | 僵尸 state='Z' | 不入目标集 |
-| 集成 | **示例回归**：kwin `argv[0]` 为 `/usr/bin/kwin_wayland` | `--match-field exe` + 全路径命中；裸名 `--match` 默认锚定下零匹配（锚定陷阱可见） |
-| 集成 | **示例回归**：示例脚本日志能区分 rc=1 / rc=3 | `$?` 出现在日志 |
+| 集成 | **ELF 回归**：kwin `argv[0]` 为 `/usr/bin/kwin_wayland` | `--match-field exe` + 全路径锚定命中 |
+| 集成 | **脚本启动器回归（本轮新增）**：`#!/bin/sh` 启动器，`exe` 指向解释器 | `--match-field exe` 对脚本路径零命中（退出 3）；`--unanchored --match-field cmdline` 命中 |
+| 集成 | **脚本启动器 comm 回归**：`comm` 为脚本名且可能截断 | `startplasmamobile` 的 comm 为 `startplasmamobi`（15 字符） |
+| 集成 | **兜底回归**：ProKmg 缺失时脚本启动器仍被杀 | `pkill -f` 不锚定子串命中 `/bin/sh /usr/bin/startplasma-wayland` |
+| 集成 | 示例脚本日志能区分 rc=1 / rc=3 | `$?` 出现在日志 |
 | 集成 | `--timeout 0` 不进入轮询 | 发信号后立即返回，无 KILL 升级 |
 | 集成 | `sent` 防重复：TERM 后进程存活至轮询 | 轮询阶段不重复发 TERM |
 | 集成 | PID 复用竞态 | starttime 不匹配，不误杀 |
@@ -429,7 +452,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 | 集成 | `wait --count` 语义 | 输出最后剩余数，退出码独立 |
 | 集成 | `--json` 的 `remaining` 仅 wait 出现 | 其他子命令为 null |
 | 集成 | `--verbose` 只写 stderr | stdout 不被污染（重定向断言） |
-| 故障注入 | ProKmg 缺失 → `pkill -f` 兜底 | 清理仍执行 |
+| 故障注入 | ProKmg 缺失 → `pkill -f` 兜底 | 清理仍执行（脚本与 ELF 均覆盖） |
 | 端到端 | 会话退出后无残留 | `list --count --allow-empty` 为 0 |
 
 ## 十二、交付里程碑
@@ -437,7 +460,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 1. **M1（核心）**：`compile` 默认锚定 + `resolve_target` + `kill`/`alive`/`list` + `--tree` + 护栏 + `ProcKey` 校验 + 零匹配退出码 3 + `sent` 集合 + `--timeout 0` 语义。
 2. **M2（可观测）**：`--json`（与 `--count` 互斥）、`--count`、`--verbose`（stderr）、`--exclude-file`（含非法正则→2）、`--match-field`。
 3. **M3（等待与信号）**：`wait`（含 `--dry-run`、`--count` 语义）、`--signal STOP/CONT` + `--allow-stop`、`--list-signals`。
-4. **M4（验收）**：接入调用方（按 §九 示例）、`pkill -f` 兜底、竞态与故障注入测试、示例回归测试。
+4. **M4（验收）**：接入调用方（按 §九 示例，**脚本用 cmdline 不锚定 / ELF 用 exe 锚定**）、`pkill -f` 兜底、竞态与故障注入测试、示例回归测试（含脚本启动器用例）。
 
 ## 十三、风险与对策
 
@@ -449,8 +472,10 @@ cargo build --release --target aarch64-unknown-linux-musl
 | `--timeout 0` 误升级 KILL | 明确"发信号即返回"，不进轮询（§6.2 步骤 6） |
 | 僵尸误判存活 | `state=='Z'` 剔除（§6.1） |
 | 锚定不一致漂移 | 默认锚定 + 正则只编译一次（§7.5） |
-| **裸名 + 默认锚定导致零匹配** | 示例统一 `--match-field exe` + 完整路径 + `$`；文档给出 cmdline 的正确用法（§五、§九） |
-| **示例豁免 `--allow-empty` 架空退出码 3** | 示例不滥用 `--allow-empty`，按 rc 分支处理，日志带 `$?`（§八.13、§九） |
+| **对脚本启动器用 `exe` 恒零匹配** | 字段按进程类型选择：脚本用 `cmdline` + `--unanchored`；示例按类型分流（§五、§7.1、§八.14、§九） |
+| **兜底 `pkill -f` 对脚本锚定开头不匹配** | 兜底按类型写：脚本用不锚定子串，ELF 用全路径锚定（§九） |
+| 裸名 + 默认锚定导致零匹配 | 字段选择指导表 + 示例统一完整路径（§五） |
+| 示例豁免 `--allow-empty` 架空退出码 3 | 示例不滥用 `--allow-empty`，按 rc 分支，日志带 `$?`（§八.13、§九） |
 | 零匹配静默成功 | 退出码 3 + `--allow-empty`（§五、§6.2） |
 | STOP 致不可恢复挂起 | 默认拒绝，需 `--allow-stop` 双重确认（§7.4） |
 | `exe` 不可读被误判 | 计 unreadable，不参与匹配（§7.2） |
@@ -459,9 +484,9 @@ cargo build --release --target aarch64-unknown-linux-musl
 | `--json` 与 `--count` 输出歧义 | 互斥，同给 → 2（§五、§八.12） |
 | `--verbose` 污染 stdout | 只写 stderr（§7.6、§八.11） |
 | `wait --count` 语义不清 | 定为"最后剩余数"，与退出码解耦（§6.5） |
-| `comm` 15 字符截断误导 | `--verbose` 时提示（§五） |
-| **`read_stat` off-by-one** | 字段偏移写死为 `nth(17)` + 单元测试断言（§7.1、§十一） |
-| **musl 构建链未定** | 列入开放问题，未定前不默认接受（§十四） |
+| `comm` 15 字符截断 / 脚本名为 comm | `--verbose` 提示 + 文档写明（§五） |
+| `read_stat` off-by-one | 字段偏移写死为 `nth(17)` + 单元测试断言（§7.1、§十一） |
+| musl 构建链未定 | 列入开放问题，未定前不默认接受（§十四） |
 | dry-run 不一致 | 单一 `resolve_target` 入口 |
 | ProKmg 单点故障 | `command -v` + `pkill -f` 兜底 + 故障注入 |
 | comm 含空格 stat 解析错 | `rsplit_once(')')` + 单元测试 |
@@ -471,10 +496,11 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 - `--json` schema 是否加版本号字段以便演进。
 - `--match-field exe` 对 `(deleted)` 是否需要单独的 `--exe-include-deleted` 过滤（当前按原样匹配）。
+- **是否为 `--match-field exe` 增加"脚本回退"语义**：当 `read_link(/proc/pid/exe)` 指向 `dash`/`bash`/`sh` 时自动回退匹配 cmdline 的 argv[1]。若做，需改名为"名义可执行路径"并在文档说明，避免 `exe` 名不副实；若不做，调用方须按 §五 的字段选择指导手动分流。当前默认**不做**，保持 `exe` 语义与内核一致。
 - `wait --count` 在零匹配时输出 `0` 还是省略（当前：输出 `0`）。
 - **musl 交叉工具链与现有 CI 的集成**：仓库 11 个 C 组件均为 `aarch64-linux-gnu-gcc -static`，CI 为 `ubuntu-latest` + binfmt；ProKmg 若走 musl，需自行解决交叉工具链，或统一为 gnu-static 复用现有构建链。此决策未定，不应默认接受。
 - 是否需 `prokmg top` 等后续子命令（本版不做）。
 
 ## 十五、一句话总结
 
-ProKmg（ProperOS Kill Manager）是**带 PID 复用防护、fork 逃逸重扫、`sent` 防重复、`--timeout 0` 明确语义、僵尸剔除、默认锚定、零匹配可见、输出通道分离、示例不豁免规范的按命令行清理与等待工具**：`--match` + 默认锚定 + `--match-field cmdline|comm|exe` 绕开 `comm` 15 字节限制并杜绝子串误匹配；示例统一 `--match-field exe` + 完整路径 + `$` 消除"裸名 vs 全路径"的锚定陷阱，并用 `$?` 分支让 0/1/2/3 可区分；`--tree` + 重扫 + `sent` 解决父死子活、fork 逃逸与重复打扰；`ProcKey{pid,starttime}` 消除 PID 复用误杀；`resolve_target` 单一入口保证 dry-run 与真实一致；退出码 3 + `--allow-empty` 让零匹配不冒充成功；`wait` 把"等退出"变成一等语义；`--json`/`--count` 互斥、`--verbose` 只写 stderr、`--exclude-file` 非法即报错；STOP/CONT 需 `--allow-stop` 双重确认；`read_stat` 字段偏移写死并配回归测试，musl 构建链作为未定项显式保留。Rust 技术栈为 `clap` + `nix` + `regex` + `serde_json` + 手写 `/proc` 解析，静态链接产出单文件二进制。
+ProKmg（ProperOS Kill Manager）是**按进程类型选择匹配字段、带 PID 复用防护、fork 逃逸重扫、`sent` 防重复、`--timeout 0` 明确语义、僵尸剔除、默认锚定、零匹配可见、输出通道分离、示例不豁免规范的按命令行清理与等待工具**：ELF 用 `--match-field exe` + 完整路径 + `$`，脚本启动器用 `--unanchored --match-field cmdline` + 路径子串——因为 `exe` 对 `#!/bin/sh` 指向解释器，一刀切会恒零匹配；`--match` + 默认锚定 + `--match-field cmdline|comm|exe` 绕开 `comm` 15 字节限制并杜绝子串误匹配；`--tree` + 重扫 + `sent` 解决父死子活、fork 逃逸与重复打扰；`ProcKey{pid,starttime}` 消除 PID 复用误杀；`resolve_target` 单一入口保证 dry-run 与真实一致；退出码 3 + `--allow-empty` 让零匹配不冒充成功；`wait` 把"等退出"变成一等语义；`--json`/`--count` 互斥、`--verbose` 只写 stderr、`--exclude-file` 非法即报错；STOP/CONT 需 `--allow-stop` 双重确认；`read_stat` 字段偏移写死并配回归测试，musl 构建链作为未定项显式保留。Rust 技术栈为 `clap` + `nix` + `regex` + `serde_json` + 手写 `/proc` 解析，静态链接产出单文件二进制。
