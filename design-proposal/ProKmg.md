@@ -16,6 +16,7 @@
 5. **幂等**：目标已不存在视为成功，重复调用无副作用。
 6. **单一入口不变量**：新增子命令与选项必须走 `resolve_target()`。
 7. **输出通道分离**：数据走 stdout，诊断/统计走 stderr。
+8. **规范与示例一致**：示例不得豁免规范刚立的规则；示例必须能暴露而非掩盖失效。
 
 **命名说明**：`ProKmg` = **Pro**perOS **K**ill **M**anager。文档与帮助首次出现展开为 "ProKmg（ProperOS Kill Manager）"。
 
@@ -24,7 +25,7 @@
 | 项 | 选择 | 理由 |
 |---|---|---|
 | 语言 | Rust 2021 | 内存安全、静态链接友好 |
-| 目标 | `aarch64-unknown-linux-musl`（兼顾 `x86_64`） | 单文件二进制，无 glibc 依赖 |
+| 目标 | `aarch64-unknown-linux-musl`（兼顾 `x86_64`）；构建链集成见 §十四 | 单文件二进制，无 glibc 依赖 |
 | CLI | `clap` v4（derive） | 子命令 + 参数声明式 |
 | 信号 | `nix` v0.29（`signal`、`process`） | 安全 `kill`/`Signal` 封装 |
 | 正则 | `regex` v1 | ERE 匹配 cmdline/comm/exe |
@@ -123,11 +124,12 @@ wait 专用：
 ```
 
 **匹配语义细则**：
-- `--match-field` 决定匹配对象：`cmdline`（NUL→空格 整串）、`comm`（短名，**内核截断至 15 字符**，`--verbose` 时对该模式打印提示）、`exe`（`/proc/<pid>/exe` 解析路径，保留 `" (deleted)"` 后缀，匹配时按原样）。
+- `--match-field` 决定匹配对象：`cmdline`（NUL→空格 整串）、`comm`（短名，内核截断至 15 字符，`--verbose` 时提示）、`exe`（`/proc/<pid>/exe` 解析路径，保留 `" (deleted)"` 后缀，按原样匹配）。
 - **默认锚定**：编译为 `^(?:<re>)`；`--unanchored` 关闭。示例中的 `^` 与默认锚定叠加幂等。
-- POSIX ERE；`--match` 与所有 `--exclude-match` / `--exclude-file` 规则**在 CLI 层一次性编译**，任一非法 → 退出 2。
+- POSIX ERE；`--match` 与所有 `--exclude-match` / `--exclude-file` 规则在 CLI 层一次性编译，任一非法 → 退出 2。
 - 正则对象贯穿 `kill`/`wait` 全流程，重扫复用同一对象。
-- **`--json` 与 `--count` 互斥**（同时给 → 退出 2）；`--verbose` 可与两者共存，但只写 stderr。
+- `--json` 与 `--count` 互斥（同给 → 2）；`--verbose` 可与两者共存，只写 stderr。
+- **匹配字段选择指导**：需要精确识别可执行文件时用 `--match-field exe`（内核解析的真实路径，与 `argv[0]` 写法无关）；仅在明确知道 `argv[0]` 形态时用 `cmdline`，且必须考虑默认锚定对裸名的影响。
 
 ## 六、核心流程
 
@@ -167,7 +169,7 @@ wait 专用：
      空 → 0；非空 → 打印残留，1
 ```
 
-**修正点**：`sent` 集合避免轮询阶段对已发 TERM 的 key 重复发送；`--timeout 0` 明确"只发一次信号即返回"，与 STOP/CONT 诊断用法兼容（不进入会误发 KILL 的轮询）。
+**要点**：`sent` 集合避免轮询重复发信号；`--timeout 0` 明确"只发一次信号即返回"，与 STOP/CONT 诊断用法兼容。
 
 ### 6.3 `alive` 流程
 
@@ -194,17 +196,30 @@ wait 专用：
    --json：输出 {remaining,count,stats,zero_match:false}
 ```
 
-**修正点**：`wait --count` 语义定为"最后一次轮询的剩余数"，与退出码解耦；`wait --dry-run` 的零匹配与非零匹配退出码显式给出。
-
 ## 七、核心实现要点
 
 ### 7.1 读 stat / comm / exe
 
 ```rust
-fn read_stat(pid: u32) -> Option<(char, u32, u64)> { /* rsplit_once(')') 同前 */ }
-fn read_comm(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{}/comm", pid)).ok().map(|s| s.trim_end().to_string())
+fn read_stat(pid: u32) -> Option<(char, u32, u64)> {
+    let s = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // comm 可能含空格/括号，从最后一个 ')' 之后分割：
+    // index 0 = state（第 3 字段）
+    // index 1 = ppid（第 4 字段）
+    // index 19 = starttime（第 22 字段）→ next() 两次后 nth(17)
+    let rest = s.rsplit_once(')')?.1;
+    let mut it = rest.split_whitespace();
+    let state = it.next()?.chars().next()?;
+    let ppid: u32 = it.next()?.parse().ok()?;
+    let starttime: u64 = it.nth(17)?.parse().ok()?;
+    Some((state, ppid, starttime))
 }
+
+fn read_comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{}/comm", pid)).ok()
+        .map(|s| s.trim_end().to_string())
+}
+
 fn read_exe(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{}/exe", pid)).ok()
         .map(|p| p.to_string_lossy().into_owned()) // 保留 " (deleted)" 后缀
@@ -223,7 +238,7 @@ fn field_value<'a>(info: &'a ProcInfo, f: MatchField) -> Option<&'a str> {
 }
 ```
 
-`exe` 不可读或字段缺失 → `field_value` 返回 `None`，该进程**不参与匹配**并计入 `unreadable`，不静默当作空串匹配。
+`exe` 不可读或字段缺失 → `field_value` 返回 `None`，该进程不参与匹配并计入 `unreadable`，不静默当作空串匹配。
 
 ### 7.3 校验-发送（防 PID 复用）
 
@@ -257,9 +272,9 @@ fn parse_signal(s: &str, allow_stop: bool) -> Result<Signal> {
 ```rust
 fn compile(raw: &str, unanchored: bool) -> Result<Regex> {
     let pat = if unanchored { raw.to_string() } else { format!("^(?:{})", raw) };
-    Regex::new(&pat).map_err(Into::into) // 非法 → 调用方映射 2
+    Regex::new(&pat).map_err(Into::into) // 非法 → 2
 }
-// --exclude-file：逐行读，跳过空行与 # 开头，逐条 compile；任一失败 → 退出 2
+// --exclude-file：逐行读，跳过空行与 # 开头，逐条 compile；任一失败 → 2
 ```
 
 ### 7.6 输出层（stdout/stderr 分离）
@@ -291,32 +306,55 @@ JSON schema 固定：`matched[]`、`count`、`stats{scanned,unreadable,matched}`
 8. **零匹配可见**：默认 3，`--allow-empty` 豁免。
 9. **`--exclude-file` 容错**：不存在/不可读/含非法正则 → 2，不静默忽略。
 10. **`sent` 集合**：轮询阶段不重复对同一 key 发信号。
-11. **输出通道分离**：`--verbose` 只写 stderr，不污染 `--json`/`--count` 的 stdout。
-12. **`--json` 与 `--count` 互斥**：同时给 → 2，避免输出歧义。
+11. **输出通道分离**：`--verbose` 只写 stderr，不污染 stdout。
+12. **`--json` 与 `--count` 互斥**：同给 → 2。
+13. **示例不豁免规范**：示例必须让零匹配（3）和残留（1）可区分，日志带 `$?`；精确识别可执行文件一律用 `--match-field exe` + 完整路径 + `$`。
 
 ## 九、调用方集成示例
 
+> **示例设计约束**：不滥用 `--allow-empty`（保留退出码 3 的可见性）；精确识别可执行文件用 `--match-field exe` + 完整路径 + `$`，对 `argv[0]` 写法免疫；日志带 `$?`，能区分 `0/1/2/3`。
+
 ```sh
 cleanup_session() {
-    if command -v prokmg >/dev/null 2>&1; then
-        prokmg kill --match '^/usr/bin/startplasmamobile' --tree --timeout 5 --allow-empty \
-            || log "warn: startplasmamobile 残留或异常"
-        prokmg kill --match '^startplasma-wayland' --tree --timeout 5 --allow-empty \
-            || log "warn: startplasma-wayland 残留或异常"
-        prokmg kill --match '^kwin_wayland' --tree --timeout 5 --signal KILL --allow-empty \
-            || log "warn: kwin 残留或异常"
-    else
+    if ! command -v prokmg >/dev/null 2>&1; then
         pkill -f '^/usr/bin/startplasmamobile' 2>/dev/null || true
         pkill -f '^startplasma-wayland'        2>/dev/null || true
         pkill -f '^kwin_wayland'               2>/dev/null || true
+        return
     fi
+
+    # 统一 --match-field exe + 完整路径 + $ 结尾：/proc/<pid>/exe 是内核解析路径，
+    # 与 argv[0] 怎么写无关，避免默认锚定下"裸名 vs 全路径"的零匹配陷阱。
+    for pat in '^/usr/bin/startplasmamobile$' '^/usr/bin/startplasma-wayland$'; do
+        prokmg kill --match-field exe --match "$pat" --tree --timeout 5
+        rc=$?
+        case "$rc" in
+            0) ;;
+            3) log "info: $pat 本就没起（零匹配）" ;;
+            *) log "warn: $pat 清理失败 rc=$rc" ;;
+        esac
+    done
+
+    prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' \
+        --tree --timeout 5 --signal KILL
+    rc=$?
+    case "$rc" in
+        0) ;;
+        3) log "info: kwin_wayland 本就没起（零匹配）" ;;
+        *) log "warn: kwin 清理失败 rc=$rc" ;;
+    esac
 }
 
 start_shell() {
     cleanup_session
     if command -v prokmg >/dev/null 2>&1; then
-        prokmg wait --match '^kwin_wayland' --timeout 10 --allow-empty \
-            || log "warn: kwin 未在 10s 内退出"
+        prokmg wait --match-field exe --match '^/usr/bin/kwin_wayland$' --timeout 10
+        rc=$?
+        case "$rc" in
+            0) ;;
+            3) log "info: kwin 本就没起" ;;
+            *) log "warn: kwin 未在 10s 内退出 rc=$rc" ;;
+        esac
     fi
     exec /usr/bin/properos-shell
 }
@@ -325,21 +363,22 @@ start_shell() {
 其他用法：
 
 ```sh
-# 只数数量，脚本断言
-[ "$(prokmg list --match '^kwin_wayland' --count --allow-empty)" -eq 0 ] || log "残留"
+# 只数数量，脚本断言（--count 不改变退出码，零匹配仍为 3，故显式 --allow-empty）
+[ "$(prokmg list --match-field exe --match '^/usr/bin/kwin_wayland$' --count --allow-empty)" -eq 0 ] \
+    || log "残留"
 
 # 诊断：统计走 stderr，JSON 走 stdout，互不干扰
-prokmg list --match '^kwin_wayland' --json --verbose 2>/dev/null | jq .count
+prokmg list --match-field exe --match '^/usr/bin/kwin_wayland$' --json --verbose 2>/dev/null | jq .count
 
-# 按 exe 真实路径匹配（注意 (deleted) 后缀）
-prokmg kill --match '^/usr/bin/kwin_wayland$' --match-field exe --tree
+# 仅当明确 argv[0] 形态时才用 cmdline；裸名必须配合 --unanchored，否则默认锚定下可能零匹配
+prokmg list --unanchored --match 'kwin_wayland'
 
 # 排除规则集中管理
-prokmg kill --match '^kwin_wayland' --exclude-file /etc/prokmg/protect.re
+prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' --exclude-file /etc/prokmg/protect.re
 
 # 临时冻结诊断：timeout 0 表示发信号即返回，不进入会升级 KILL 的轮询
-prokmg kill --match '^kwin_wayland' --signal STOP --allow-stop --timeout 0
-prokmg kill --match '^kwin_wayland' --signal CONT --allow-stop --timeout 0
+prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' --signal STOP --allow-stop --timeout 0
+prokmg kill --match-field exe --match '^/usr/bin/kwin_wayland$' --signal CONT --allow-stop --timeout 0
 ```
 
 ## 十、构建与部署
@@ -355,11 +394,13 @@ cargo build --release --target aarch64-unknown-linux-musl
 # target/aarch64-unknown-linux-musl/release/prokmg
 ```
 
-## 十一、测试策略（含 v5 修正项回归）
+> 构建链与仓库现有 CI 的集成方式见 §十四，未定前不应默认接受 musl。
+
+## 十一、测试策略
 
 | 层级 | 用例 | 断言 |
 |---|---|---|
-| 单元 | `read_stat` 对 `/proc/self/stat` | state/ppid/starttime 正确 |
+| 单元 | `read_stat` 对 `/proc/self/stat` | state/ppid/starttime 正确；**starttime 为第 22 字段（`nth(17)`），防 off-by-one** |
 | 单元 | comm 含空格/括号 | 从最后一个 `)` 分割 |
 | 单元 | `read_cmdline` 15/17/19 字符名 | 长名可匹配 |
 | 单元 | 默认锚定 vs `--unanchored` | 开头命中 / 子串命中 |
@@ -372,13 +413,14 @@ cargo build --release --target aarch64-unknown-linux-musl
 | 单元 | `--signal STOP` 无 `--allow-stop` | 退出 2 |
 | 单元 | `--signal STOP --allow-stop` | 成功发送 |
 | 单元 | `--list-signals` | 标注需 `--allow-stop` 者 |
-| 单元 | `--exclude-file` 不存在 | 退出 2 |
-| 单元 | `--exclude-file` 含非法正则 | 退出 2 |
+| 单元 | `--exclude-file` 不存在/非法正则 | 退出 2 |
 | 单元 | `--exclude-file` 含空行/`#` | 正确跳过 |
 | 单元 | 树遍历 PPID 环 | 不死循环 |
 | 单元 | 僵尸 state='Z' | 不入目标集 |
-| 集成 | **`--timeout 0` 不进入轮询** | 发信号后立即返回，无 KILL 升级 |
-| 集成 | **`sent` 防重复**：TERM 后进程存活至轮询 | 轮询阶段不重复发 TERM |
+| 集成 | **示例回归**：kwin `argv[0]` 为 `/usr/bin/kwin_wayland` | `--match-field exe` + 全路径命中；裸名 `--match` 默认锚定下零匹配（锚定陷阱可见） |
+| 集成 | **示例回归**：示例脚本日志能区分 rc=1 / rc=3 | `$?` 出现在日志 |
+| 集成 | `--timeout 0` 不进入轮询 | 发信号后立即返回，无 KILL 升级 |
+| 集成 | `sent` 防重复：TERM 后进程存活至轮询 | 轮询阶段不重复发 TERM |
 | 集成 | PID 复用竞态 | starttime 不匹配，不误杀 |
 | 集成 | fork 逃逸 | 轮询重扫捕获新后代并发送 |
 | 集成 | dry-run 与真实目标集一致 | PID 集合相等 |
@@ -395,7 +437,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 1. **M1（核心）**：`compile` 默认锚定 + `resolve_target` + `kill`/`alive`/`list` + `--tree` + 护栏 + `ProcKey` 校验 + 零匹配退出码 3 + `sent` 集合 + `--timeout 0` 语义。
 2. **M2（可观测）**：`--json`（与 `--count` 互斥）、`--count`、`--verbose`（stderr）、`--exclude-file`（含非法正则→2）、`--match-field`。
 3. **M3（等待与信号）**：`wait`（含 `--dry-run`、`--count` 语义）、`--signal STOP/CONT` + `--allow-stop`、`--list-signals`。
-4. **M4（验收）**：接入调用方、`pkill -f` 兜底、竞态与故障注入测试。
+4. **M4（验收）**：接入调用方（按 §九 示例）、`pkill -f` 兜底、竞态与故障注入测试、示例回归测试。
 
 ## 十三、风险与对策
 
@@ -403,21 +445,24 @@ cargo build --release --target aarch64-unknown-linux-musl
 |---|---|
 | PID 复用误杀 | `ProcKey{pid,starttime}` + 发送前校验（§7.3） |
 | fork 逃逸漏杀 | 轮询重扫，仅对 `key ∉ sent` 发送（§6.2 步骤 7b） |
-| **轮询重复发信号** | `sent` 集合（§6.2、§八.10） |
-| **`--timeout 0` 误升级 KILL** | 明确"发信号即返回"，不进轮询（§6.2 步骤 6） |
+| 轮询重复发信号 | `sent` 集合（§6.2、§八.10） |
+| `--timeout 0` 误升级 KILL | 明确"发信号即返回"，不进轮询（§6.2 步骤 6） |
 | 僵尸误判存活 | `state=='Z'` 剔除（§6.1） |
 | 锚定不一致漂移 | 默认锚定 + 正则只编译一次（§7.5） |
+| **裸名 + 默认锚定导致零匹配** | 示例统一 `--match-field exe` + 完整路径 + `$`；文档给出 cmdline 的正确用法（§五、§九） |
+| **示例豁免 `--allow-empty` 架空退出码 3** | 示例不滥用 `--allow-empty`，按 rc 分支处理，日志带 `$?`（§八.13、§九） |
 | 零匹配静默成功 | 退出码 3 + `--allow-empty`（§五、§6.2） |
 | STOP 致不可恢复挂起 | 默认拒绝，需 `--allow-stop` 双重确认（§7.4） |
 | `exe` 不可读被误判 | 计 unreadable，不参与匹配（§7.2） |
-| `exe` 含 `(deleted)` 误匹配 | 保留后缀按原样匹配，文档说明（§7.1） |
+| `exe` 含 `(deleted)` 误匹配 | 保留后缀按原样匹配（§7.1） |
 | `--exclude-file` 静默失效 | 不存在/不可读/非法正则 → 2（§7.5、§八.9） |
-| **`--json` 与 `--count` 输出歧义** | 互斥，同给 → 2（§五、§八.12） |
-| **`--verbose` 污染 stdout** | 只写 stderr（§7.6、§八.11） |
-| **`wait --count` 语义不清** | 定为"最后剩余数"，与退出码解耦（§6.5） |
-| **`comm` 15 字符截断误导** | `--verbose` 时提示（§五） |
+| `--json` 与 `--count` 输出歧义 | 互斥，同给 → 2（§五、§八.12） |
+| `--verbose` 污染 stdout | 只写 stderr（§7.6、§八.11） |
+| `wait --count` 语义不清 | 定为"最后剩余数"，与退出码解耦（§6.5） |
+| `comm` 15 字符截断误导 | `--verbose` 时提示（§五） |
+| **`read_stat` off-by-one** | 字段偏移写死为 `nth(17)` + 单元测试断言（§7.1、§十一） |
+| **musl 构建链未定** | 列入开放问题，未定前不默认接受（§十四） |
 | dry-run 不一致 | 单一 `resolve_target` 入口 |
-| 正则误杀 | 默认锚定、`--exclude-match`、dry-run |
 | ProKmg 单点故障 | `command -v` + `pkill -f` 兜底 + 故障注入 |
 | comm 含空格 stat 解析错 | `rsplit_once(')')` + 单元测试 |
 | PPID 环 | `visited` 集合（§6.1） |
@@ -426,9 +471,10 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 - `--json` schema 是否加版本号字段以便演进。
 - `--match-field exe` 对 `(deleted)` 是否需要单独的 `--exe-include-deleted` 过滤（当前按原样匹配）。
-- `wait --count` 在零匹配时是否应输出 `0` 还是省略（当前：输出 `0`）。
+- `wait --count` 在零匹配时输出 `0` 还是省略（当前：输出 `0`）。
+- **musl 交叉工具链与现有 CI 的集成**：仓库 11 个 C 组件均为 `aarch64-linux-gnu-gcc -static`，CI 为 `ubuntu-latest` + binfmt；ProKmg 若走 musl，需自行解决交叉工具链，或统一为 gnu-static 复用现有构建链。此决策未定，不应默认接受。
 - 是否需 `prokmg top` 等后续子命令（本版不做）。
 
 ## 十五、一句话总结
 
-ProKmg（ProperOS Kill Manager）是**带 PID 复用防护、fork 逃逸重扫、`sent` 防重复、`--timeout 0` 明确语义、僵尸剔除、默认锚定、零匹配可见、输出通道分离的按命令行清理与等待工具**：`--match` + 默认锚定 + `--match-field cmdline|comm|exe` 绕开 `comm` 15 字节限制并杜绝子串误匹配；`--tree` + 重扫 + `sent` 解决父死子活、fork 逃逸与重复打扰；`ProcKey{pid,starttime}` 消除 PID 复用误杀；`resolve_target` 单一入口保证 dry-run 与真实一致；退出码 3 + `--allow-empty` 让零匹配不冒充成功；`wait` 把"等退出"变成一等语义；`--json`/`--count` 互斥、`--verbose` 只写 stderr、`--exclude-file` 非法即报错，保证输出与容错都可预期；STOP/CONT 需 `--allow-stop` 双重确认。Rust 技术栈为 `clap` + `nix` + `regex` + `serde_json` + 手写 `/proc` 解析，静态链接产出单文件二进制。
+ProKmg（ProperOS Kill Manager）是**带 PID 复用防护、fork 逃逸重扫、`sent` 防重复、`--timeout 0` 明确语义、僵尸剔除、默认锚定、零匹配可见、输出通道分离、示例不豁免规范的按命令行清理与等待工具**：`--match` + 默认锚定 + `--match-field cmdline|comm|exe` 绕开 `comm` 15 字节限制并杜绝子串误匹配；示例统一 `--match-field exe` + 完整路径 + `$` 消除"裸名 vs 全路径"的锚定陷阱，并用 `$?` 分支让 0/1/2/3 可区分；`--tree` + 重扫 + `sent` 解决父死子活、fork 逃逸与重复打扰；`ProcKey{pid,starttime}` 消除 PID 复用误杀；`resolve_target` 单一入口保证 dry-run 与真实一致；退出码 3 + `--allow-empty` 让零匹配不冒充成功；`wait` 把"等退出"变成一等语义；`--json`/`--count` 互斥、`--verbose` 只写 stderr、`--exclude-file` 非法即报错；STOP/CONT 需 `--allow-stop` 双重确认；`read_stat` 字段偏移写死并配回归测试，musl 构建链作为未定项显式保留。Rust 技术栈为 `clap` + `nix` + `regex` + `serde_json` + 手写 `/proc` 解析，静态链接产出单文件二进制。
