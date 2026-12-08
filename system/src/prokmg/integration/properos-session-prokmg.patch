@@ -1,0 +1,98 @@
+diff --git a/system/overlay/usr/bin/properos-session b/system/overlay/usr/bin/properos-session
+index 6e5bac14f..a23503343 100644
+--- a/system/overlay/usr/bin/properos-session
++++ b/system/overlay/usr/bin/properos-session
+@@ -14,24 +14,88 @@
+ # ByUsi Studio 官网：https://www.byusistudio.fun
+ 
+ SPID=""
++PROKMG="${PROKMG:-prokmg}"
+ 
+ # KWin / plasmashell 会逃出本单元的 cgroup（PAMName=login 让 pam_systemd 把它们
+ # 放进 logind session），systemd 的 KillMode 收不到它们，只能按名字收尸。
+ # 不清干净的话残留进程还占着 DRM master 和 tty1，framebuffer 桌面拿不到显示。
++#
++# 匹配字段按进程类型选（design-proposal/ProKmg.md §五、§九）：
++#   startplasmamobile / startplasma-wayland 是 #!/bin/sh 脚本：
++#     /proc/<pid>/exe 指向解释器，comm 被内核截断到 15 字节
++#     （startplasmamobile → startplasmamobi），旧写法 pkill -x 永远杀不掉。
++#     只有 cmdline（不锚定）能可靠命中。
++#   kwin_wayland / plasmashell / plasma_session 是 ELF：comm 短名不会被截断，
++#     exe/comm 精确匹配都可靠。
++cleanup_session() {
++    if ! command -v "$PROKMG" >/dev/null 2>&1; then
++        # 兜底：脚本启动器用不锚定的 cmdline 子串，ELF 用 comm 短名
++        pkill -f '/usr/bin/startplasmamobile' 2>/dev/null || true
++        pkill -f '/usr/bin/startplasma-wayland' 2>/dev/null || true
++        pkill -x kwin_wayland 2>/dev/null || true
++        pkill -x plasmashell 2>/dev/null || true
++        pkill -x plasma_session 2>/dev/null || true
++        return 0
++    fi
++
++    for p in /usr/bin/startplasmamobile /usr/bin/startplasma-wayland; do
++        "$PROKMG" kill --unanchored --match-field cmdline --match "$p" --tree --timeout 5
++        rc=$?
++        case "$rc" in
++            0) ;;
++            3) echo "properos-session: $p 本就没起（零匹配 rc=3）" >&2 ;;
++            *) echo "properos-session: $p 清理失败 rc=$rc" >&2 ;;
++        esac
++    done
++
++    "$PROKMG" kill --match-field exe --match '^/usr/bin/kwin_wayland$' \
++        --tree --timeout 5 --signal KILL
++    rc=$?
++    case "$rc" in
++        0) ;;
++        3) echo "properos-session: kwin_wayland 本就没起（零匹配 rc=3）" >&2 ;;
++        *) echo "properos-session: kwin_wayland 清理失败 rc=$rc" >&2 ;;
++    esac
++
++    for name in plasmashell plasma_session; do
++        "$PROKMG" kill --match-field comm --match "^${name}\$" --timeout 5
++        rc=$?
++        case "$rc" in
++            0) ;;
++            3) ;;
++            *) echo "properos-session: $name 清理失败 rc=$rc" >&2 ;;
++        esac
++    done
++}
++
++# KWin 必须真正退出，DRM master 才会释放给 framebuffer 桌面。
++wait_kwin_gone() {
++    command -v "$PROKMG" >/dev/null 2>&1 || return 0
++    "$PROKMG" wait --match-field exe --match '^/usr/bin/kwin_wayland$' --timeout 10
++    rc=$?
++    case "$rc" in
++        0) echo "properos-session: kwin_wayland 已退出" >&2 ;;
++        3) echo "properos-session: kwin_wayland 本就没起（零匹配 rc=3）" >&2 ;;
++        *) echo "properos-session: kwin_wayland 未在 10s 内退出 rc=$rc" >&2 ;;
++    esac
++}
++
+ start_shell() {
+     echo "properos-session: $1，使用 framebuffer 桌面" >&2
+     if [ -n "$SPID" ]; then kill "$SPID" 2>/dev/null || true; fi
+-    pkill -x plasmashell 2>/dev/null || true
+-    pkill -x kwin_wayland 2>/dev/null || true
+-    pkill -x plasma_session 2>/dev/null || true
+-    pkill -x startplasmamobile 2>/dev/null || true
+-    pkill -x startplasma-wayland 2>/dev/null || true
++    cleanup_session
++    wait_kwin_gone
+     sleep 1
+     # fbcon 只在前台 VT 上重绘；切到空闲 VT，避免被控制台输出一帧帧盖掉
+     chvt 7 2>/dev/null || true
+     exec /usr/bin/properos-shell
+ }
+ 
++# 只取函数做调试/测试时用：PROPEROS_SESSION_SOURCE_ONLY=1 . /usr/bin/properos-session
++if [ "${PROPEROS_SESSION_SOURCE_ONLY:-0}" = "1" ]; then
++    return 0 2>/dev/null || exit 0
++fi
++
+ # 没有 DRM 设备就没有 Wayland 可谈，直接交给 framebuffer 桌面
+ if [ ! -e /dev/dri/card0 ]; then
+     start_shell "没有 /dev/dri/card0"

@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 主机侧：单元 + 集成测试（覆盖退出码 0/1/2/3、字段分流、timeout 0、tree、fork 逃逸）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked -- --test-threads=1
+
+  # ARM64：musl 静态交叉编译 + qemu-user 冒烟（与仓库其它 C 组件的 aarch64 目标一致）
+  arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: install musl cross toolchain
+        run: |
+          curl -fL -o /tmp/musl.tgz https://musl.cc/aarch64-linux-musl-cross.tgz
+          sudo tar xzf /tmp/musl.tgz -C /opt
+          echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+      - name: build
+        run: ./build.sh
+      - name: 静态性断言
+        run: |
+          file dist/prokmg-aarch64 | grep -q "ARM aarch64"
+          readelf -d dist/prokmg-aarch64 | grep -q NEEDED && exit 1 || true
+      - name: qemu 冒烟
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+          qemu-aarch64-static dist/prokmg-aarch64 --version
+          qemu-aarch64-static dist/prokmg-aarch64 kill --list-signals
+          qemu-aarch64-static dist/prokmg-aarch64 list --match prokmg-no-such-proc; test $? -eq 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prokmg-aarch64
+          path: dist/prokmg-aarch64
