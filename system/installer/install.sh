@@ -505,9 +505,12 @@ setup_services() {
     mkdir -p "$wants" "$MNT/etc/systemd/system/sockets.target.wants"
 
     # 系统级服务（不含桌面）
-    for unit in properd.service properos-firstboot.service properos-console.service; do
+    for unit in properd.service properos-firstboot.service properos-console.service prosd.service; do
         [ -f "$MNT/usr/lib/systemd/system/$unit" ] && ln -sf "/usr/lib/systemd/system/$unit" "$wants/"
     done
+    # ProSD 的监听 socket：ProSD 重启时 inode 不变，沙箱里的 bind mount 才不会失效
+    [ -f "$MNT/usr/lib/systemd/system/prosd.socket" ] && \
+        ln -sf /usr/lib/systemd/system/prosd.socket "$MNT/etc/systemd/system/sockets.target.wants/"
 
     # 桌面：安装完成就必须进 Plasma Mobile。properos-session 负责起
     # startplasmamobile（KWin + mobileshell）；只有在没有 /dev/dri/card0

@@ -234,9 +234,11 @@ mkdir -p "$W" "$G" "$ROOT/etc/systemd/system/sockets.target.wants" "$ROOT/etc/sy
 # 系统级服务。桌面不进 multi-user.wants：properos-session 由 graphical.target 拉起，
 # properos-shell 只在没有 DRM 时由会话脚本自己 exec（或手动 systemctl start）。
 # 两者同时 enable 会互相 Conflicts，抢跑的往往是 framebuffer 版，画面就不是 Plasma 了。
-for unit in properd.service properos-firstboot.service properos-console.service systemd-networkd.service; do
+for unit in properd.service properos-firstboot.service properos-console.service systemd-networkd.service prosd.service; do
     [ -f "$ROOT/usr/lib/systemd/system/$unit" ] && ln -sf "/usr/lib/systemd/system/$unit" "$W/"
 done
+# ProSD 由 socket activation 持有监听 fd（沙箱里 bind mount 的 inode 不能变）
+ln -sf /usr/lib/systemd/system/prosd.socket "$ROOT/etc/systemd/system/sockets.target.wants/" 2>/dev/null || true
 ln -sf /usr/lib/systemd/system/properos-session.service "$G/" 2>/dev/null || true
 # 复用旧 rootfs 时清掉历史残留，否则 shell 会抢在会话前启动
 rm -f "$W/properos-session.service" "$W/properos-shell.service"
