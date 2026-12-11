@@ -1,8 +1,9 @@
 /* ProperOS 25.0.0 Mobile · StBoot
  *
  * 角色：引导阶段 2，接管 ProLoader 挂载好的只读系统分区，完成：
- *   1. 挂载 /data 数据分区（读写）
- *   2. 首次启动时从系统种子初始化 /data 下的 etc、var、home、root
+ *   1. 挂载 /data 数据分区（读写），协商 /data/schema 布局版本
+ *   2. /etc 用 overlayfs（upper 按槽隔离），身份文件跨槽共享，
+ *      dpkg/apt 状态按槽隔离
  *   3. 以 bind mount 叠加为可写层（系统本体保持只读，可 A/B 回滚）
  *   4. 迁移 /proc /sys /dev /run 并 switch_root 到真正的 init
  *
@@ -74,24 +75,22 @@ static int mount_data(const char *dev, const char *target)
     return -1;
 }
 
-/* 把系统种子复制到数据分区（仅首次或缺失时）。
+/* 把 src 整棵树复制到 dst（仅首次或缺失时）。
  * 先解到临时目录，成功后再 rename 就位：这样中途失败不会留下一个
  * 「目录已存在」的半成品，让下次启动误以为播种完成。
  * 返回 1 表示 dst 可用，0 表示失败。 */
-static int seed_dir(const char *name)
+static int seed_tree(const char *src, const char *dst, const char *label)
 {
-    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN], tmp[PATH_MAX_LEN];
-    snprintf(src, sizeof(src), "%s/%s", g_root, name);
-    snprintf(dst, sizeof(dst), "%s/%s/%s", g_root, DATA_MNT, name);
+    char tmp[PATH_MAX_LEN];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", dst, (int)getpid());
 
     if (!dir_exists(src)) return 1;         /* 系统本来没有这个目录 */
     if (dir_exists(dst)) {
-        dbg("/data/%s exists, skipping seed", name);
+        dbg("%s exists, skipping seed", dst);
         return 1;
     }
 
-    info("first boot: seeding /data/%s", name);
+    info("first boot: seeding %s", label);
     run_shell(xasprintf("rm -rf '%s'", tmp));
     if (mkdir_p(tmp, 0755) < 0) {
         err("failed to create %s: %s", tmp, strerror(errno));
@@ -99,7 +98,7 @@ static int seed_dir(const char *name)
     }
 
     /* 用系统 tar 保留权限与符号链接；initramfs 内为 busybox tar */
-    char *argv[] = { "tar", "-C", src, "-cf", "-", ".", NULL };
+    char *argv[] = { "tar", "-C", (char *)src, "-cf", "-", ".", NULL };
     int pipefd[2];
     if (pipe(pipefd) < 0) { run_shell(xasprintf("rm -rf '%s'", tmp)); return 0; }
     pid_t pid = fork();
@@ -128,13 +127,33 @@ static int seed_dir(const char *name)
     int ok = (pid > 0 && pid2 > 0 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0 &&
               WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
     if (!ok) {
-        warn("/data/%s seed failed, keeping read-only system copy", name);
+        warn("%s seed failed, keeping read-only system copy", label);
         run_shell(xasprintf("rm -rf '%s'", tmp));
         return 0;
     }
     if (rename(tmp, dst) < 0) {
         err("failed to activate %s: %s", dst, strerror(errno));
         run_shell(xasprintf("rm -rf '%s'", tmp));
+        return 0;
+    }
+    return 1;
+}
+
+static int seed_dir(const char *name)
+{
+    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+    snprintf(src, sizeof(src), "%s/%s", g_root, name);
+    snprintf(dst, sizeof(dst), "%s/%s/%s", g_root, DATA_MNT, name);
+    return seed_tree(src, dst, name);
+}
+
+/* 单文件播种：目标已存在时不覆盖，避免把用户改过的配置重置回系统默认。 */
+static int seed_file(const char *src, const char *dst)
+{
+    if (!file_exists(src)) return 1;
+    if (file_exists(dst)) return 1;
+    if (copy_file(src, dst, 0644) < 0) {
+        warn("cannot seed %s: %s", dst, strerror(errno));
         return 0;
     }
     return 1;
@@ -156,6 +175,274 @@ static int bind_over(const char *name)
         warn("cannot mark %s private: %s", dst, strerror(errno));
     dbg("writable layer over /%s", name);
     return 0;
+}
+
+/* ---------------- /data 布局（M2） ----------------
+ * 旧实现把 etc 整棵播种到 /data 再 bind：升级后新系统新增的 /etc 文件
+ * 在旧系统里完全看不到，回滚后配置就「退回上一版」。现在改成：
+ *   /etc        overlayfs，lower=系统只读 /etc，upper=/data/overlay/<slot>/etc
+ *   identity    machine-id/hostname/passwd/shadow/group/localtime 跨槽共享
+ *   dpkg/apt    /data/slots/<slot>/，与槽内系统文件强绑定，绝不跨槽共享
+ */
+static int bind_path(const char *src, const char *dst)
+{
+    if (mount(src, dst, NULL, MS_BIND, NULL) < 0) {
+        warn("bind %s -> %s failed: %s", src, dst, strerror(errno));
+        return -1;
+    }
+    if (mount(NULL, dst, NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+        warn("cannot mark %s private: %s", dst, strerror(errno));
+    return 0;
+}
+
+/* /data/schema：布局版本。读失败视为旧数据（0），由本次启动补写当前版本。 */
+static int data_schema_read(void)
+{
+    char path[PATH_MAX_LEN];
+    snprintf(path, sizeof(path), "%s/%s/schema", g_root, DATA_MNT);
+    char *s = read_file(path, NULL);
+    if (!s) return 0;
+    char *eq = strchr(s, '=');
+    int v = atoi(eq ? eq + 1 : s);
+    free(s);
+    return v;
+}
+
+static void data_schema_write(int v)
+{
+    char path[PATH_MAX_LEN], buf[64];
+    snprintf(path, sizeof(path), "%s/%s/schema", g_root, DATA_MNT);
+    int n = snprintf(buf, sizeof(buf), "data_schema=%d\n", v);
+    if (write_file_atomic(path, buf, (size_t)n) == 0) chmod(path, 0644);
+    else warn("cannot write %s: %s", path, strerror(errno));
+}
+
+/* machine-id 必须跨槽一致：硬件码确定性生成，重装/换数据分区都不变。
+ * 空文件（镜像里 20-rootfs.sh 会清空）也按缺失处理。 */
+static void ensure_machine_id(const char *dst)
+{
+    if (file_exists(dst)) {
+        size_t n = 0;
+        char *d = read_file(dst, &n);
+        if (d) {
+            int nonempty = n > 0;
+            free(d);
+            if (nonempty) return;
+        }
+    }
+
+    char hw[256];
+    if (properos_hwid(hw, sizeof(hw)) == 0) {
+        sha256_ctx c;
+        uint8_t d[32];
+        char hex[65];
+        sha256_init(&c);
+        sha256_update(&c, hw, strlen(hw));
+        sha256_final(&c, d);
+        sha256_hex(d, hex);
+        hex[32] = '\0';
+        if (write_file(dst, hex, 32) == 0) return;
+    }
+
+    FILE *f = fopen("/dev/urandom", "rb");
+    char id[33] = {0};
+    if (f) {
+        unsigned char raw[16];
+        if (fread(raw, 1, sizeof(raw), f) == sizeof(raw))
+            for (int i = 0; i < 16; i++) sprintf(id + i * 2, "%02x", raw[i]);
+        fclose(f);
+    }
+    if (id[0]) write_file(dst, id, 32);
+}
+
+static const char *const g_identity_files[] = {
+    "machine-id", "hostname", "passwd", "shadow", "group", "localtime",
+};
+
+static mode_t identity_mode(const char *name)
+{
+    if (!strcmp(name, "shadow")) return 0600;
+    if (!strcmp(name, "group"))  return 0640;
+    if (!strcmp(name, "passwd")) return 0644;
+    return 0644;
+}
+
+/* 首启初始化 /data/identity：从系统只读副本复制。任何一步失败都返回 0，
+ * 调用方据此改用 tmpfs upper（配置不持久化），而不是让 /etc 半残。 */
+static int identity_init(void)
+{
+    char idir[PATH_MAX_LEN];
+    snprintf(idir, sizeof(idir), "%s/%s/identity", g_root, DATA_MNT);
+    if (mkdir_p(idir, 0700) < 0 && !dir_exists(idir)) {
+        err("cannot create %s: %s", idir, strerror(errno));
+        return 0;
+    }
+
+    for (size_t i = 0; i < ARRAY_LEN(g_identity_files); i++) {
+        const char *name = g_identity_files[i];
+        char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+        snprintf(src, sizeof(src), "%s/etc/%s", g_root, name);
+        snprintf(dst, sizeof(dst), "%s/%s", idir, name);
+
+        if (!strcmp(name, "machine-id")) {
+            ensure_machine_id(dst);
+            if (!file_exists(dst)) {
+                err("cannot initialize %s", dst);
+                return 0;
+            }
+            continue;
+        }
+        if (!file_exists(src)) continue;
+        if (file_exists(dst)) continue;
+        if (copy_file(src, dst, identity_mode(name)) < 0) {
+            err("cannot seed identity %s: %s", dst, strerror(errno));
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* identity 文件必须在 overlay 之后逐个 bind：它们跨槽共享，且不能进 upper
+ * （否则回滚时白化/旧副本会把账户信息带回上一版）。 */
+static void bind_identity_files(void)
+{
+    char idir[PATH_MAX_LEN];
+    snprintf(idir, sizeof(idir), "%s/%s/identity", g_root, DATA_MNT);
+
+    for (size_t i = 0; i < ARRAY_LEN(g_identity_files); i++) {
+        const char *name = g_identity_files[i];
+        char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+        snprintf(src, sizeof(src), "%s/%s", idir, name);
+        snprintf(dst, sizeof(dst), "%s/etc/%s", g_root, name);
+        if (!file_exists(src)) continue;
+
+        /* 目标可能是符号链接（localtime）或 overlay 白化后的缺失项：
+         * bind mount 的目标必须是真实文件，否则 EINVAL。 */
+        struct stat st;
+        if (lstat(dst, &st) == 0 && !S_ISREG(st.st_mode)) unlink(dst);
+        if (!file_exists(dst) && write_file(dst, "", 0) < 0) {
+            warn("cannot create bind target %s: %s", dst, strerror(errno));
+            continue;
+        }
+        bind_path(src, dst);
+    }
+}
+
+/* 组装 /etc overlay。返回 1 表示 /etc 可写层已就位；0 表示失败，调用方
+ * 退回「播种 + bind」的旧行为。
+ * safe_mode/identity 不可用时 upper 放 tmpfs：系统能起来，但配置不持久化。 */
+static int setup_etc_overlay(int safe_mode, int identity_ok)
+{
+    char lower[PATH_MAX_LEN], target[PATH_MAX_LEN];
+    char upper[PATH_MAX_LEN], work[PATH_MAX_LEN];
+    snprintf(lower, sizeof(lower), "%s/etc", g_root);
+    snprintf(target, sizeof(target), "%s/etc", g_root);
+
+    if (safe_mode || !identity_ok) {
+        const char *tmpfs = "/run/etc-upper";
+        mkdir_p(tmpfs, 0755);
+        if (mount("tmpfs", tmpfs, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=64m") < 0 &&
+            !mountinfo_mounted(tmpfs)) {
+            err("cannot create volatile /etc upper: %s", strerror(errno));
+            return 0;
+        }
+        snprintf(upper, sizeof(upper), "%s/upper", tmpfs);
+        snprintf(work,  sizeof(work),  "%s/work", tmpfs);
+    } else {
+        char base[PATH_MAX_LEN], legacy[PATH_MAX_LEN];
+        snprintf(base, sizeof(base), "%s/%s/overlay/%s", g_root, DATA_MNT, g_slot);
+        if (mkdir_p(base, 0755) < 0 && !dir_exists(base)) {
+            err("cannot create %s: %s", base, strerror(errno));
+            return 0;
+        }
+
+        /* 旧版 /data/etc 是整棵副本：迁移成 upper，升级后至少保留用户改动。
+         * 目标已存在（新布局已建过 upper）时不再覆盖。 */
+        snprintf(upper, sizeof(upper), "%s/etc", base);
+        snprintf(work,  sizeof(work),  "%s/.etc-work", base);
+        snprintf(legacy, sizeof(legacy), "%s/%s/etc", g_root, DATA_MNT);
+        if (!dir_exists(upper) && dir_exists(legacy)) {
+            if (rename(legacy, upper) == 0)
+                info("migrated legacy /data/etc into overlay upper");
+            else
+                warn("cannot migrate /data/etc into overlay upper: %s", strerror(errno));
+        }
+    }
+
+    if (mkdir_p(upper, 0755) < 0 || mkdir_p(work, 0755) < 0) {
+        err("cannot create overlay upper/work: %s", strerror(errno));
+        return 0;
+    }
+
+    char opts[3 * PATH_MAX_LEN];
+    snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work);
+    if (mount("overlay", target, "overlay", MS_NOSUID | MS_NODEV, opts) < 0) {
+        warn("overlay /etc failed (%s), falling back to bind layer", strerror(errno));
+        return 0;
+    }
+    info("overlay /etc ready (%s)", (safe_mode || !identity_ok) ? "volatile" : "persistent");
+    return 1;
+}
+
+static int slot_state_dir(char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s/slots/%s", g_root, DATA_MNT, g_slot);
+    return mkdir_p(out, 0755) == 0 || dir_exists(out);
+}
+
+/* dpkg/apt 状态按槽隔离（H1）：它们的记录必须和本槽的系统文件一一对应，
+ * 跨槽共享会在回滚后出现「数据库说已装、磁盘上是旧版本」。 */
+static int seed_slot_state(void)
+{
+    char base[PATH_MAX_LEN];
+    if (!slot_state_dir(base, sizeof(base))) return 0;
+
+    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+    snprintf(src, sizeof(src), "%s/var/lib/dpkg", g_root);
+    snprintf(dst, sizeof(dst), "%s/dpkg", base);
+    if (!seed_tree(src, dst, "slot dpkg database")) return 0;
+
+    snprintf(src, sizeof(src), "%s/var/lib/apt/lists", g_root);
+    snprintf(dst, sizeof(dst), "%s/apt-lists", base);
+    if (!seed_tree(src, dst, "slot apt lists")) return 0;
+
+    snprintf(src, sizeof(src), "%s/var/lib/apt/extended_states", g_root);
+    snprintf(dst, sizeof(dst), "%s/apt-extended_states", base);
+    if (!file_exists(src)) {
+        if (!file_exists(dst)) write_file(dst, "", 0);
+    } else if (!seed_file(src, dst) || !file_exists(dst)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 必须在 bind_over("var") 之后调用：此时 /var 已指向 /data/var。 */
+static void bind_slot_state(void)
+{
+    char base[PATH_MAX_LEN];
+    if (!slot_state_dir(base, sizeof(base))) return;
+
+    char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
+    snprintf(src, sizeof(src), "%s/dpkg", base);
+    snprintf(dst, sizeof(dst), "%s/var/lib/dpkg", g_root);
+    if (dir_exists(src)) {
+        mkdir_p(dst, 0755);
+        bind_path(src, dst);
+    }
+
+    snprintf(src, sizeof(src), "%s/apt-lists", base);
+    snprintf(dst, sizeof(dst), "%s/var/lib/apt/lists", g_root);
+    if (dir_exists(src)) {
+        mkdir_p(dst, 0755);
+        bind_path(src, dst);
+    }
+
+    snprintf(src, sizeof(src), "%s/apt-extended_states", base);
+    snprintf(dst, sizeof(dst), "%s/var/lib/apt/extended_states", g_root);
+    if (file_exists(src)) {
+        if (!file_exists(dst)) write_file(dst, "", 0);
+        bind_path(src, dst);
+    }
 }
 
 static void move_mnt(const char *name)
@@ -492,48 +779,50 @@ int main(int argc, char **argv)
     }
 
     if (have_data) {
-        /* 首次启动种子；只有播种成功才 bind 覆盖，失败时保留只读系统副本。
-         * 旧实现不管 tar 失败都 bind，半成品 /data/etc 会永久生效。 */
-        int ok_etc  = seed_dir("etc");
+        /* /data 布局版本协商（H8）：旧系统读到更高 schema 时不能去解析新
+         * 格式，改用「只读 + 最小服务」的安全模式，由用户决定继续或恢复出厂。 */
+        int schema = data_schema_read();
+        int safe_mode = 0;
+        if (schema > PROPEROS_DATA_SCHEMA) {
+            safe_mode = 1;
+            warn("/data schema %d is newer than supported %d, entering safe mode",
+                 schema, PROPEROS_DATA_SCHEMA);
+            setenv("PROPEROS_SAFE", "1", 1);
+            mkdir_p("/run/properos", 0755);
+            if (write_file("/run/properos/safe-mode", "1", 1) == 0)
+                chmod("/run/properos/safe-mode", 0644);
+        } else if (schema < PROPEROS_DATA_SCHEMA) {
+            data_schema_write(PROPEROS_DATA_SCHEMA);
+        }
+
+        /* 跨槽共享的身份文件：machine-id / hostname / passwd / shadow / group / localtime */
+        int identity_ok = identity_init();
+        if (!identity_ok)
+            warn("identity init failed: /etc will run on a volatile layer");
+
+        /* 补写上次未落盘的启动确认（必须在挂可写层之前，路径仍是真实 /data） */
+        settle_pending_confirm();
+
+        /* /etc 用 overlayfs：lower 是系统只读副本，upper 按槽隔离。
+         * 失败时退回旧行为（整棵播种 + bind），至少还能启动。 */
+        int etc_overlay = setup_etc_overlay(safe_mode, identity_ok);
+
         int ok_var  = seed_dir("var");
         int ok_home = seed_dir("home");
         int ok_root = seed_dir("root");
-        /* 设备标识：由硬件唯一标识确定性生成，重装/换数据分区后仍然一致。
-         * 旧实现用 /dev/urandom，导致 machine-id 每次重建 /data 都变，
-         * 依赖它的设备码与各类本地绑定一起失效。 */
-        char mid[PATH_MAX_LEN];
-        snprintf(mid, sizeof(mid), "%s/%s/etc/machine-id", g_root, DATA_MNT);
-        if (!file_exists(mid)) {
-            char hw[256];
-            if (properos_hwid(hw, sizeof(hw)) == 0) {
-                sha256_ctx c;
-                uint8_t d[32];
-                char hex[65];
-                sha256_init(&c);
-                sha256_update(&c, hw, strlen(hw));
-                sha256_final(&c, d);
-                sha256_hex(d, hex);
-                hex[32] = '\0';
-                write_file(mid, hex, 32);
-            } else {
-                FILE *f = fopen("/dev/urandom", "rb");
-                char id[33] = {0};
-                if (f) {
-                    unsigned char raw[16];
-                    if (fread(raw, 1, sizeof(raw), f) == sizeof(raw))
-                        for (int i = 0; i < 16; i++) sprintf(id + i * 2, "%02x", raw[i]);
-                    fclose(f);
-                }
-                if (id[0]) write_file(mid, id, 32);
-            }
-        }
-        /* 补写上次未落盘的启动确认（必须在 bind_over 之前，路径仍是真实 /data） */
-        settle_pending_confirm();
 
-        if (ok_etc)  bind_over("etc");
+        /* dpkg/apt 状态按槽隔离：必须在 bind_over("var") 之前播种，
+         * 否则读到的是 /data/var 里跨槽共享的旧数据库（H1）。 */
+        if (!seed_slot_state())
+            warn("cannot seed per-slot dpkg state; apt/dpkg may share cross-slot data");
+
+        if (!etc_overlay && seed_dir("etc")) bind_over("etc");
         if (ok_var)  bind_over("var");
         if (ok_home) bind_over("home");
         if (ok_root) bind_over("root");
+
+        if (ok_var) bind_slot_state();
+        bind_identity_files();
     } else {
         /* 无数据分区：把原始 /etc /var 先绑定到临时点，再用 tmpfs 覆盖并回填，
          * 保证系统仍能启动且配置完整（仅在内存中，掉电丢失） */

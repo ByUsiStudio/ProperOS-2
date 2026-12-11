@@ -13,8 +13,10 @@
 #include "../common/properos.h"
 #include "../common/sha256.h"
 #include "../common/unlock_record.h"
+#include "../common/ed25519.h"
 #include <sys/sysmacros.h>
 #include <sys/time.h>
+#include <sys/statvfs.h>
 
 #define ESP_MNT      "/esp"
 #define SYSROOT      "/sysroot"
@@ -208,6 +210,77 @@ static int sums_path_ok(const char *name)
     return 1;
 }
 
+/* 64 位十六进制公钥 -> 32 字节 */
+static int hex32_decode(const char *hex, uint8_t out[32])
+{
+    if (!hex || strlen(hex) != 64) return -1;
+    for (int i = 0; i < 32; i++) {
+        unsigned v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = hex[i * 2 + j];
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return -1;
+            v = (v << 4) | (unsigned)d;
+        }
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+/* SHA256SUMS 的 Ed25519 分离签名（M3/L1）。
+ * 规则：存在 .sig 就必须验签通过；require_sig=1 时缺 .sig 也算失败。
+ * 信任根是编译进 ProLoader 的公钥，私钥不在设备上。 */
+static int verify_sums_signature(const char *slot, const char *raw, size_t len,
+                                 char *reason, size_t reasonlen)
+{
+    char sigpath[PATH_MAX_LEN];
+    snprintf(sigpath, sizeof(sigpath), ESP_MNT "/slots/%s/SHA256SUMS.sig", slot);
+
+    int need = parse_bool(kv_get(&g_cfg, "require_sig", "0"), 0) ||
+               parse_bool(kv_get(&g_state, "require_sig", "0"), 0);
+
+    if (!file_exists(sigpath)) {
+        if (need) {
+            snprintf(reason, reasonlen, "missing SHA256SUMS.sig");
+            return -1;
+        }
+        dbg("slot %s has no signature (require_sig=0), skipping", slot);
+        return 0;
+    }
+
+#ifdef PROPEROS_BOOT_PUBKEY
+    uint8_t pk[32], sig[64];
+    if (hex32_decode(PROPEROS_BOOT_PUBKEY, pk) < 0) {
+        snprintf(reason, reasonlen, "invalid embedded boot public key");
+        return -1;
+    }
+
+    size_t slen = 0;
+    char *s = read_file(sigpath, &slen);
+    if (!s || slen != 64) {
+        free(s);
+        snprintf(reason, reasonlen, "invalid SHA256SUMS.sig");
+        return -1;
+    }
+    memcpy(sig, s, 64);
+    free(s);
+
+    if (ed25519_verify(pk, raw, len, sig) != 0) {
+        snprintf(reason, reasonlen, "SHA256SUMS signature mismatch");
+        return -1;
+    }
+    info("slot %s signature verified", slot);
+    return 0;
+#else
+    /* 构建时没生成密钥：签名文件来路不明，绝不能当成通过 */
+    snprintf(reason, reasonlen, "signed manifest but no embedded public key");
+    return -1;
+#endif
+}
+
 /* 校验 /esp/slots/<slot>/SHA256SUMS 中列出的全部文件。
  * 收紧规则（C5/M1）：
  *   - 清单必须包含 Image 与 initramfs.img；
@@ -228,6 +301,10 @@ static int verify_slot(const char *slot, char *reason, size_t reasonlen)
         snprintf(reason, reasonlen, "missing SHA256SUMS");
         return -1;
     }
+    /* 验签要覆盖清单原始字节，而下面的逐行解析会写入 NUL；先留一份副本 */
+    char *raw = xmalloc(len + 1);
+    memcpy(raw, data, len);
+    raw[len] = '\0';
 
     int rc = 0, checked = 0, lineno = 0;
     int have_image = 0, have_initrd = 0;
@@ -287,6 +364,8 @@ static int verify_slot(const char *slot, char *reason, size_t reasonlen)
                  have_image ? "initramfs.img" : "Image");
         rc = -1;
     }
+    if (rc == 0) rc = verify_sums_signature(slot, raw, len, reason, reasonlen);
+    free(raw);
     if (rc == 0) info("slot %s verified (%d files)", slot, checked);
     return rc;
 }
@@ -346,6 +425,86 @@ static int esp_remount(int readonly)
     return mount_remount(ESP_MNT, base | (readonly ? MS_RDONLY : 0), NULL);
 }
 
+/* ---------------- 引导日志落 ESP（M2） ----------------
+ * plog 双写：控制台照常输出，同时把每一行追加到内存缓冲；
+ * 只在 ESP 处于 rw 窗口（写 slotstate、移交前）时落盘。
+ * 64 KiB 轮转为 boot.log.1；ESP 剩余空间 < 2 MiB 时停止写日志，
+ * 否则日志会把 ESP 写满，slotstate 反而写不进去。 */
+#define BOOTLOG_MAX  (64 * 1024)
+#define BOOTLOG_PATH ESP_MNT "/proloader/boot.log"
+
+static char   g_bootlog[BOOTLOG_MAX];
+static size_t g_bootlog_len;
+static int    g_bootlog_full;
+
+static void bootlog_sink(const char *line)
+{
+    size_t n = strlen(line);
+    if (g_bootlog_full) return;
+    if (g_bootlog_len + n > sizeof(g_bootlog)) {
+        g_bootlog_full = 1;
+        return;
+    }
+    memcpy(g_bootlog + g_bootlog_len, line, n);
+    g_bootlog_len += n;
+}
+
+/* 调用方必须已把 ESP 挂成 rw（见 state_save / 移交前 flush）。 */
+static void bootlog_flush_locked(void)
+{
+    if (g_bootlog_len == 0) return;
+    if (!mountinfo_mounted(ESP_MNT)) return;
+
+    struct statvfs vfs;
+    if (statvfs(ESP_MNT, &vfs) == 0) {
+        uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        if (avail < (2u << 20)) {
+            warn("ESP free space below 2MiB, boot log truncated");
+            kv_set(&g_state, "log", "truncated");
+            g_bootlog_len = 0;
+            g_bootlog_full = 1;
+            return;
+        }
+    }
+
+    struct stat sb;
+    if (stat(BOOTLOG_PATH, &sb) == 0 &&
+        (uint64_t)sb.st_size + g_bootlog_len > BOOTLOG_MAX) {
+        char rot[PATH_MAX_LEN];
+        snprintf(rot, sizeof(rot), "%s.1", BOOTLOG_PATH);
+        unlink(rot);                        /* vfat 的 rename 不覆盖已有文件 */
+        if (rename(BOOTLOG_PATH, rot) < 0)
+            warn("cannot rotate boot log: %s", strerror(errno));
+    }
+
+    int fd = open(BOOTLOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        dbg("cannot open %s: %s", BOOTLOG_PATH, strerror(errno));
+        return;
+    }
+    size_t off = 0;
+    int ok = 1;
+    while (off < g_bootlog_len) {
+        ssize_t w = write(fd, g_bootlog + off, g_bootlog_len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+
+    if (ok) {
+        g_bootlog_len = 0;
+    } else {
+        warn("cannot write boot log: %s", strerror(errno));
+        kv_set(&g_state, "log", "truncated");
+        g_bootlog_len = 0;
+        g_bootlog_full = 1;
+    }
+}
+
 /* 把内存中的 slotstate 写回 ESP。返回 0 表示已落盘。
  * 失败时本次启动的 tries 不会累加，下次启动也不会因此误回滚。 */
 static int state_save(void)
@@ -355,6 +514,8 @@ static int state_save(void)
         warn("cannot remount ESP rw; slot state not persisted (degraded=slotstate)");
         return -1;
     }
+    /* 正在 rw 窗口：先把积攒的引导日志落盘（可能更新 log=truncated） */
+    bootlog_flush_locked();
     int rc = kv_save(&g_state, STATE_PATH);
     sync();
     if (esp_remount(1) < 0) warn("cannot remount ESP back to read-only");
@@ -438,6 +599,13 @@ static void recovery_shell(const char *why)
     printf("      mkdir -p /esp && mount -t vfat /dev/<esp> /esp\n");
     printf("  ------------------------------------------------------------\n");
     fflush(stdout);
+
+    /* 进 shell 前尽力落盘：恢复现场最需要的就是这份日志 */
+    if (mountinfo_mounted(ESP_MNT) && esp_remount(0) == 0) {
+        bootlog_flush_locked();
+        sync();
+        esp_remount(1);
+    }
 
     char *argv[] = { "/bin/sh", NULL };
     execv("/bin/sh", argv);
@@ -558,9 +726,14 @@ static int unlock_record_valid(void)
 
 static int boot_main(void)
 {
+    /* 先挂接日志第二输出：pseudo fs/ESP 阶段的错误也要进 boot.log */
+    plog_set_line_sink(bootlog_sink);
     banner();
     setup_pseudo_fs();
     read_cmdline();
+    struct timeval t0;
+    gettimeofday(&t0, NULL);
+    info("boot start: epoch=%ld", (long)t0.tv_sec);
     info("kernel cmdline: %s", g_cmdline);
 
     /* properos.recovery=1：GRUB 恢复菜单直接进入 initramfs 恢复 shell，
@@ -711,10 +884,19 @@ static int boot_main(void)
     if (cmdline_get("properos.data", datadev, sizeof(datadev)) && datadev[0])
         setenv("PROPEROS_DATA", datadev, 1);
 
-    /* exec 前卸载 ESP（H7）：用户态需要时由 bootctl 自己挂载，
-     * 避免整条引导期间 ESP 一直可写。 */
-    if (umount2(ESP_MNT, MNT_DETACH) < 0)
-        warn("cannot unmount ESP before handover: %s", strerror(errno));
+    /* exec 前把剩余日志落盘，再卸载 ESP（H7）：用户态需要时由 bootctl
+     * 自己挂载，避免整条引导期间 ESP 一直可写。 */
+    if (mountinfo_mounted(ESP_MNT)) {
+        if (esp_remount(0) == 0) {
+            bootlog_flush_locked();
+            sync();
+            esp_remount(1);
+        } else {
+            warn("cannot remount ESP rw for final log flush");
+        }
+        if (umount2(ESP_MNT, MNT_DETACH) < 0)
+            warn("cannot unmount ESP before handover: %s", strerror(errno));
+    }
 
     char *argv[] = { stboot, "--root", SYSROOT, "--slot", (char *)active, NULL };
     info("handing over to StBoot (slot %s)", active);

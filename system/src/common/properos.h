@@ -31,9 +31,17 @@
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define PATH_MAX_LEN 512
 
+/* /data 布局版本（H8）：写入 /data/schema，回滚到旧系统时用于协商。
+ * 旧系统读到更高版本不会去解析新格式，而是进入安全模式。 */
+#define PROPEROS_DATA_SCHEMA 1
+
 /* ---------- 日志 ---------- */
 void plog_open(const char *ident);
 void plog(int level, const char *fmt, ...);
+/* 第二输出目标（M2：ProLoader 把引导日志转存 ESP）。
+ * 回调收到完整一行（含换行），实现方不得阻塞或再次打日志。 */
+typedef void (*plog_line_fn)(const char *line);
+void plog_set_line_sink(plog_line_fn fn);
 #define LOG_ERR  0
 #define LOG_WARN 1
 #define LOG_INFO 2

@@ -5,11 +5,33 @@
 #define _GNU_SOURCE
 #include "../common/properos.h"
 #include "../common/sha256.h"
+#include "../common/ed25519.h"
 #include <sys/statvfs.h>
 
 #define ESP "/boot/efi"
 #define STATE ESP "/proloader/slotstate"
 #define CONF  ESP "/proloader/proloader.conf"
+/* 维护机把私钥放这里后，repair 才能重签；设备出厂镜像里不带该文件 */
+#define SIGN_KEY "/etc/properos/boot-signing.key"
+
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t outlen)
+{
+    if (!hex || strlen(hex) != outlen * 2) return -1;
+    for (size_t i = 0; i < outlen; i++) {
+        unsigned v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = hex[i * 2 + j];
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return -1;
+            v = (v << 4) | (unsigned)d;
+        }
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
 
 static void usage(void)
 {
@@ -325,6 +347,34 @@ static int cmd_repair(void)
         err("cannot write %s: %s", sums, strerror(errno));
         kv_free(&st); kv_free(&cfg);
         return 1;
+    }
+
+    /* 清单内容变了，旧签名必然失效。有维护私钥时立即重签；
+     * 没有私钥就删掉 .sig 并告警——留着只会让 ProLoader 判定签名不符。 */
+    char sigpath[PATH_MAX_LEN];
+    snprintf(sigpath, sizeof(sigpath), ESP "/slots/%s/SHA256SUMS.sig", active);
+    int signed_ok = 0;
+    if (file_exists(SIGN_KEY)) {
+        char *khex = read_file(SIGN_KEY, NULL);
+        uint8_t sk[ED25519_SEC_LEN];
+        if (!khex || hex_to_bytes(trim(khex), sk, sizeof(sk)) < 0) {
+            warn("%s is not a valid Ed25519 private key", SIGN_KEY);
+        } else {
+            uint8_t sig[ED25519_SIG_LEN];
+            if (ed25519_sign(sk, out, o, sig) == 0 &&
+                write_file_atomic_mode(sigpath, (const char *)sig, sizeof(sig), 0644) == 0) {
+                signed_ok = 1;
+                info("re-signed %s", sums);
+            } else {
+                err("cannot write %s", sigpath);
+            }
+        }
+        free(khex);
+    }
+    if (!signed_ok && file_exists(sigpath)) {
+        unlink(sigpath);
+        warn("removed %s: no signing key (require_sig=1 slots will fail verification)",
+             sigpath);
     }
 
     char key[40], epoch[32];

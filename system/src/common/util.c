@@ -5,6 +5,12 @@ int plog_level = LOG_INFO;
 
 static FILE *g_logfp;
 static int   g_syslog;
+static plog_line_fn g_line_sink;
+
+void plog_set_line_sink(plog_line_fn fn)
+{
+    g_line_sink = fn;
+}
 
 void plog_open(const char *ident)
 {
@@ -50,8 +56,16 @@ void plog(int level, const char *fmt, ...)
             fclose(k);
         }
     }
-    fprintf(g_logfp, "properos[%s]: %s\n", level_name(level), msg);
-    fflush(g_logfp);
+
+    /* 文件与控制台双写：不能 dup2 到 ESP（M2），串口/屏幕上的引导信息
+     * 必须保留，否则现场调试反而看不到任何输出。 */
+    char line[2200];
+    int n = snprintf(line, sizeof(line), "properos[%s]: %s\n", level_name(level), msg);
+    if (n > 0) {
+        fprintf(g_logfp, "%s", line);
+        fflush(g_logfp);
+        if (g_line_sink) g_line_sink(line);
+    }
 }
 
 void *xmalloc(size_t n)
