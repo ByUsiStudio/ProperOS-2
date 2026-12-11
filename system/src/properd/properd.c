@@ -215,6 +215,16 @@ static void write_state(void)
     sb_append(&buf, &len, &cap, "]}");
     write_file_atomic(STATE_DIR "/services.json", buf, len);
     free(buf);
+
+    /* 健康报告：bootconfirm 只在读到 ok 时才确认本次启动。
+     * 判据是「没有服务连续失败到上限后停住」，只看 PID 1 活着会让
+     * 「systemd 正常但桌面反复崩溃」的坏系统被误标成 good（M6）。 */
+    int degraded = 0;
+    for (int i = 0; i < g_nsvc; i++) {
+        service_t *s = &g_svc[i];
+        if (!s->running && s->restart != 0 && s->restarts >= MAX_RESTARTS) degraded = 1;
+    }
+    write_file_atomic(STATE_DIR "/health", degraded ? "degraded" : "ok", degraded ? 8 : 2);
 }
 
 static void reply(int fd, const char *fmt, ...)
