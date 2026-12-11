@@ -23,7 +23,9 @@ INCS   := -Icommon
 
 # libpro：ProSD 客户端库（应用唯一入口），产出 libpro.a 与安装用头文件
 LIBPRO_HDR := common/libpro/libpro.h
-LIBPRO_OBJ := $(BIN)/obj/libpro.o
+# 协议编解码（proto.c）同时编进 libpro.a：客户端也需要 ps_wr_* / ps_req_parse，
+# 否则应用链接 libpro.a 会出现未定义符号。
+LIBPRO_OBJ := $(BIN)/obj/libpro.o $(BIN)/obj/proto.o
 LIBPRO     := $(BIN)/libpro.a
 
 # ProSD：系统属性/配置/权限/事件的唯一服务
@@ -80,7 +82,11 @@ $(BIN)/prosd: $(PROSD_SRC) prosd/prosd.h $(COMMON) | $(BIN)
 # libpro 静态库：应用链接 libpro.a 即可，不直接碰 socket/sysfs
 $(BIN)/obj/libpro.o: common/libpro/libpro.c $(LIBPRO_HDR) prosd/prosd.h | $(BIN)
 	mkdir -p $(BIN)/obj
-	$(CC) $(CFLAGS) $(INCS) -c -o $@ common/libpro/libpro.c
+	$(CC) $(CFLAGS) $(INCS) -pthread -c -o $@ common/libpro/libpro.c
+
+$(BIN)/obj/proto.o: prosd/proto.c prosd/prosd.h | $(BIN)
+	mkdir -p $(BIN)/obj
+	$(CC) $(CFLAGS) $(INCS) -c -o $@ prosd/proto.c
 
 $(BIN)/libpro.a: $(LIBPRO_OBJ)
 	$(AR) rcs $@ $^
