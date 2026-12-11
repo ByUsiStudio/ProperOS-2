@@ -738,6 +738,13 @@ int main(int argc, char **argv)
 
     info("StBoot start, root %s, slot %s", g_root, g_slot);
 
+    /* 槽名会拼进 /data/overlay/<slot> 与 /data/slots/<slot> 的路径：
+     * 只接受 a/b，避免 --slot ../../x 把可写层指到别处。 */
+    if (strcmp(g_slot, "a") && strcmp(g_slot, "b")) {
+        warn("invalid slot '%s', falling back to a", g_slot);
+        g_slot = "a";
+    }
+
     char datadev[PATH_MAX_LEN];
     char datamnt[PATH_MAX_LEN];
     snprintf(datamnt, sizeof(datamnt), "%s/%s", g_root, DATA_MNT);
