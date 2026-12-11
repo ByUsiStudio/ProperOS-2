@@ -102,14 +102,19 @@ lf_fix "$REPO/src" "$REPO/tools"
 # prosign（构建机本地编译器），再生成密钥，最后才编译整套组件。
 log "准备引导签名密钥"
 mkdir -p "$WORK/keys" "$REPO/src/build/arm64"
-make -C "$REPO/src" ARCH=arm64 -s build/host/prosign
-BOOT_KEY="$WORK/keys/boot.key"
-if [ ! -f "$BOOT_KEY" ]; then
-    "$REPO/src/build/host/prosign" keygen "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+BOOT_KEY=""
+if make -C "$REPO/src" ARCH=arm64 -s build/host/prosign; then
+    BOOT_KEY="$WORK/keys/boot.key"
+    if [ ! -f "$BOOT_KEY" ]; then
+        "$REPO/src/build/host/prosign" keygen "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+    else
+        "$REPO/src/build/host/prosign" pubkey "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+    fi
+    chmod 0600 "$BOOT_KEY"
 else
-    "$REPO/src/build/host/prosign" pubkey "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+    rm -f "$REPO/src/build/arm64/boot_pubkey.hex"
+    warn "无法构建 prosign（缺少 host cc？）：跳过引导签名"
 fi
-chmod 0600 "$BOOT_KEY"
 
 make -C "$REPO/src" ARCH=arm64 -s -j"$JOBS"
 make -C "$REPO/src" ARCH=arm64 install DESTDIR="$ROOT"
@@ -210,11 +215,13 @@ rm -rf "$SIGDIR"; mkdir -p "$SIGDIR"
 cp -f "$DIST/kernel/Image-properos-25.0.0" "$SIGDIR/Image"
 cp -f "$WORK/initramfs-arm64.cpio.gz" "$SIGDIR/initramfs.img"
 ( cd "$SIGDIR" && sha256sum Image initramfs.img > SHA256SUMS )
-if [ -f "$BOOT_KEY" ]; then
+if [ -n "$BOOT_KEY" ] && [ -f "$BOOT_KEY" ]; then
     "$REPO/src/build/host/prosign" sign "$BOOT_KEY" "$SIGDIR/SHA256SUMS" "$SIGDIR/SHA256SUMS.sig"
     install -Dm644 "$SIGDIR/SHA256SUMS"     "$ROOT/boot/proloader-SHA256SUMS"
     install -Dm644 "$SIGDIR/SHA256SUMS.sig" "$ROOT/boot/proloader-SHA256SUMS.sig"
 else
+    # 不能留下上一次构建的清单/签名：它们指向旧的内核，会被原样搬进 ESP
+    rm -f "$ROOT/boot/proloader-SHA256SUMS" "$ROOT/boot/proloader-SHA256SUMS.sig"
     warn "未生成引导签名私钥：ProLoader 只做 SHA-256 完整性校验"
 fi
 
