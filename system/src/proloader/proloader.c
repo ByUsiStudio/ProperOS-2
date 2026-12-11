@@ -210,6 +210,7 @@ static int sums_path_ok(const char *name)
     return 1;
 }
 
+#ifdef PROPEROS_BOOT_PUBKEY
 /* 64 位十六进制公钥 -> 32 字节 */
 static int hex32_decode(const char *hex, uint8_t out[32])
 {
@@ -229,6 +230,7 @@ static int hex32_decode(const char *hex, uint8_t out[32])
     }
     return 0;
 }
+#endif /* PROPEROS_BOOT_PUBKEY */
 
 /* SHA256SUMS 的 Ed25519 分离签名（M3/L1）。
  * 规则：存在 .sig 就必须验签通过；require_sig=1 时缺 .sig 也算失败。
@@ -663,7 +665,7 @@ static int cmd_verify(const char *slot)
     return ok ? 0 : 1;
 }
 
-static int cmd_status(void)
+static int cmd_status(int show_log)
 {
     setup_pseudo_fs();
     char esp[PATH_MAX_LEN];
@@ -688,6 +690,13 @@ static int cmd_status(void)
                usable ? "usable" : "unusable", kv_get_int(&g_state, key, 0),
                kv_get(&g_state, gkey, "0"),
                usable ? "" : "  reason: ", usable ? "" : reason);
+    }
+
+    /* 售后只要拿到 ESP 就能定位：--log 直接输出引导日志 */
+    if (show_log) {
+        char *log = read_file(ESP_MNT "/proloader/boot.log", NULL);
+        printf("\n--- /proloader/boot.log ---\n%s\n", log ? log : "(empty)");
+        free(log);
     }
     return 0;
 }
@@ -912,7 +921,8 @@ int main(int argc, char **argv)
     plog_open("proloader");
 
     if (argc > 1 && !strcmp(argv[1], "verify")) return cmd_verify(argc > 2 ? argv[2] : "a");
-    if (argc > 1 && !strcmp(argv[1], "status")) return cmd_status();
+    if (argc > 1 && !strcmp(argv[1], "status"))
+        return cmd_status(argc > 2 && !strcmp(argv[2], "--log"));
     if (argc > 1 && !strcmp(argv[1], "--version")) {
         printf("ProLoader %s (%s / %s)\n", PROPEROS_VERSION, PROPEROS_VENDOR, PROPEROS_AUTHOR);
         return 0;

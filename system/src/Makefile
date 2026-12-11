@@ -28,6 +28,8 @@ INCS   := -Icommon
 BOOT_PUBKEY := $(strip $(shell cat $(BIN)/boot_pubkey.hex 2>/dev/null))
 ifneq ($(BOOT_PUBKEY),)
 CFLAGS += -DPROPEROS_BOOT_PUBKEY=\"$(BOOT_PUBKEY)\"
+# 公钥变化必须触发重链，否则换钥后旧二进制仍认旧签名
+BOOT_PUBKEY_DEP := $(BIN)/boot_pubkey.hex
 endif
 
 # libpro：ProSD 客户端库（应用唯一入口），产出 libpro.a 与安装用头文件
@@ -76,8 +78,8 @@ all: $(TARGETS)
 $(BIN):
 	mkdir -p $@
 
-$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) common/ed25519.c $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
+$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) common/ed25519.c $(COMMON) $(BOOT_PUBKEY_DEP) | $(BIN)
+	$(CC) $(CFLAGS) $(INCS) -o $@ $(filter %.c,$^) $(LDFLAGS)
 
 $(BIN)/stboot: stboot/stboot.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
