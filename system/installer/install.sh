@@ -382,8 +382,7 @@ EOF
 }
 
 setup_boot_files() {
-    local slot_dir="$ESP_MNT/slots/a"
-    mkdir -p "$slot_dir" "$ESP_MNT/proloader" "$ESP_MNT/boot/grub" "$ESP_MNT/EFI/BOOT" "$ESP_MNT/slots/b"
+    mkdir -p "$ESP_MNT/proloader" "$ESP_MNT/boot/grub" "$ESP_MNT/EFI/BOOT"
 
     local kimg initrd
     if [ "$ARCH" = "arm64" ]; then kimg="/boot/Image-properos-25.0.0"; else kimg="/boot/vmlinuz-properos-25.0.0"; fi
@@ -391,9 +390,16 @@ setup_boot_files() {
     [ -f "$kimg" ] || die "Kernel not found: $kimg"
     [ -f "$initrd" ] || die "Initramfs not found: $initrd"
 
-    cp -f "$kimg" "$slot_dir/Image"
-    cp -f "$initrd" "$slot_dir/initramfs.img"
-    ( cd "$slot_dir" && sha256sum Image initramfs.img > SHA256SUMS )
+    # 两个槽都必须在安装时填满。旧实现只填 A 槽，A 一旦校验失败或超过
+    # tries，备槽没有内核 -> 只能进救援模式（H9）。
+    local slot slot_dir
+    for slot in a b; do
+        slot_dir="$ESP_MNT/slots/$slot"
+        mkdir -p "$slot_dir"
+        cp -f "$kimg" "$slot_dir/Image"
+        cp -f "$initrd" "$slot_dir/initramfs.img"
+        ( cd "$slot_dir" && sha256sum Image initramfs.img > SHA256SUMS )
+    done
 
     # 系统内保留一份，便于 bootctl 升级/救援
     mkdir -p "$MNT/boot"
@@ -404,8 +410,9 @@ setup_boot_files() {
         cp -f /usr/lib/properos/boot/*.EFI "$MNT/usr/lib/properos/boot/" 2>/dev/null || true
     fi
 
-    local sys_partuuid
+    local sys_partuuid data_partuuid
     sys_partuuid=$(blkid -s PARTUUID -o value "$SYSTEM")
+    data_partuuid=$(blkid -s PARTUUID -o value "$DATA")
 
     cat > "$ESP_MNT/proloader/proloader.conf" <<EOF
 # ProLoader configuration - ProperOS 25.0.0 Mobile
@@ -415,14 +422,18 @@ max_tries=3
 verify=1
 splash_message=ProperOS 25.0.0 Mobile - ByUsi Studio
 system_partuuid=$sys_partuuid
+data_partuuid=$data_partuuid
 EOF
 
     cat > "$ESP_MNT/proloader/slotstate" <<EOF
 active=a
+pending_slot=a
+pending_epoch=0
 a_tries=0
 b_tries=0
 a_good=1
-b_good=0
+b_good=1
+rescue_count=0
 last_slot=a
 EOF
 }
@@ -458,9 +469,9 @@ menuentry "ProperOS 25.0.0 Mobile   Slot B" {
     initrd /slots/b/initramfs.img
 }
 
-menuentry "Recovery shell (single user)" {
+menuentry "Recovery shell (initramfs)" {
     search --no-floppy --label --set=root PROPEROS
-    linux /slots/a/Image root=PARTUUID=$sys_partuuid rootfstype=ext4 rw rootwait loglevel=7 $console properos.slot=a init=/bin/bash
+    linux /slots/a/Image root=PARTUUID=$sys_partuuid rootfstype=ext4 rw rootwait loglevel=7 $console properos.slot=a properos.recovery=1
     initrd /slots/a/initramfs.img
 }
 EOF
@@ -502,7 +513,9 @@ setup_services() {
     rm -f "$MNT/etc/systemd/system/serial-getty@ttyAMA0.service"
 
     local wants="$MNT/etc/systemd/system/multi-user.target.wants"
-    mkdir -p "$wants" "$MNT/etc/systemd/system/sockets.target.wants"
+    mkdir -p "$wants" "$MNT/etc/systemd/system/sockets.target.wants" \
+             "$MNT/etc/systemd/system/timers.target.wants"
+    chmod 0755 "$MNT/usr/lib/properos/firstboot" "$MNT/usr/lib/properos/bootconfirm" 2>/dev/null || true
 
     # 系统级服务（不含桌面）
     for unit in properd.service properos-firstboot.service properos-console.service prosd.service; do
@@ -511,6 +524,10 @@ setup_services() {
     # ProSD 的监听 socket：ProSD 重启时 inode 不变，沙箱里的 bind mount 才不会失效
     [ -f "$MNT/usr/lib/systemd/system/prosd.socket" ] && \
         ln -sf /usr/lib/systemd/system/prosd.socket "$MNT/etc/systemd/system/sockets.target.wants/"
+    # 启动确认：每次启动 90 s 后由 properd 的 health 报告门控清零 tries
+    [ -f "$MNT/usr/lib/systemd/system/properos-bootconfirm.timer" ] && \
+        ln -sf /usr/lib/systemd/system/properos-bootconfirm.timer \
+               "$MNT/etc/systemd/system/timers.target.wants/"
 
     # 桌面：安装完成就必须进 Plasma Mobile。properos-session 负责起
     # startplasmamobile（KWin + mobileshell）；只有在没有 /dev/dri/card0

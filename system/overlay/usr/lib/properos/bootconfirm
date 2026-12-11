@@ -1,0 +1,21 @@
+#!/bin/sh
+# ProperOS 25.0.0 Mobile · 启动确认
+#
+# 每次启动 90 秒后执行一次：只有 properd 报告系统健康时才把本次启动
+# 标记为成功（清零 tries）。这样 A/B 的 tries 语义才是「未被确认的
+# 启动次数」，而不是「失败次数」。
+set -u
+
+health=/run/properos/health
+
+if [ ! -f "$health" ]; then
+    echo "bootconfirm: no health report from properd, skipping confirmation" >&2
+    exit 0
+fi
+
+if [ "$(cat "$health" 2>/dev/null)" != "ok" ]; then
+    echo "bootconfirm: system is degraded, not confirming this boot" >&2
+    exit 0
+fi
+
+exec /usr/sbin/properos-bootctl confirm

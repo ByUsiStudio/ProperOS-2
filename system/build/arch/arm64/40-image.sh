@@ -13,7 +13,7 @@ DATA_IMG="$STAGE/data.img"
 
 ESP_MIB=256
 SYS_MIB=6144
-DATA_MIB=1024
+DATA_MIB=4096
 TOTAL_MIB=$((1 + ESP_MIB + SYS_MIB + DATA_MIB))
 
 SYS_PARTUUID="1A2B3C4D-0002-4A2B-9C3D-000000000002"
@@ -25,9 +25,12 @@ rm -rf "$STAGE"; mkdir -p "$STAGE/esp"
 log "准备 ESP 内容"
 mkdir -p "$STAGE/esp"/{EFI/BOOT,boot/grub,slots/a,slots/b,proloader}
 cp -f "$REPO/overlay/usr/lib/properos/boot/BOOTAA64.EFI" "$STAGE/esp/EFI/BOOT/BOOTAA64.EFI"
-cp -f "$DIST/kernel/Image-properos-25.0.0" "$STAGE/esp/slots/a/Image"
-cp -f "$ROOT/boot/initramfs-properos.img" "$STAGE/esp/slots/a/initramfs.img"
-( cd "$STAGE/esp/slots/a" && sha256sum Image initramfs.img > SHA256SUMS )
+# 两个槽都要填满：只填 A 槽时，A 一旦校验失败或超过 tries 备槽就是空的（H9）
+for slot in a b; do
+    cp -f "$DIST/kernel/Image-properos-25.0.0" "$STAGE/esp/slots/$slot/Image"
+    cp -f "$ROOT/boot/initramfs-properos.img" "$STAGE/esp/slots/$slot/initramfs.img"
+    ( cd "$STAGE/esp/slots/$slot" && sha256sum Image initramfs.img > SHA256SUMS )
+done
 
 # 可选设备树：真机（U-Boot / 无 UEFI 内建 DTB 的板子）用 PROPEROS_DTB 指定
 DTB_ARG=""
@@ -59,9 +62,9 @@ $DTB_ARG
     initrd /slots/a/initramfs.img
 }
 
-menuentry "Recovery shell（单用户）" {
+menuentry "Recovery shell（initramfs）" {
     search --no-floppy --label --set=root PROPEROS
-    linux /slots/a/Image root=PARTUUID=$SYS_PARTUUID rootfstype=ext4 rw rootwait loglevel=7 console=ttyAMA0,115200 console=tty0 properos.slot=a init=/bin/bash
+    linux /slots/a/Image root=PARTUUID=$SYS_PARTUUID rootfstype=ext4 rw rootwait loglevel=7 console=ttyAMA0,115200 console=tty0 properos.slot=a properos.recovery=1
 $DTB_ARG
     initrd /slots/a/initramfs.img
 }
@@ -75,14 +78,18 @@ max_tries=3
 verify=1
 splash_message=ProperOS 25.0.0 Mobile · ByUsi Studio
 system_partuuid=$SYS_PARTUUID
+data_partuuid=$DATA_PARTUUID
 EOF
 
 cat > "$STAGE/esp/proloader/slotstate" <<EOF
 active=a
+pending_slot=a
+pending_epoch=0
 a_tries=0
 b_tries=0
 a_good=1
-b_good=0
+b_good=1
+rescue_count=0
 last_slot=a
 EOF
 

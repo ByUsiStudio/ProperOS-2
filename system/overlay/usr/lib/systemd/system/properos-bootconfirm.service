@@ -1,0 +1,11 @@
+[Unit]
+Description=ProperOS boot confirmation
+Documentation=file:///usr/lib/properos/bootconfirm
+After=local-fs.target
+RequiresMountsFor=/boot/efi
+ConditionPathExists=/run/properos/boot.status
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/properos/bootconfirm
+TimeoutStartSec=90

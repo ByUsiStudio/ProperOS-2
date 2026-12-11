@@ -4,8 +4,20 @@ set -e
 
 echo "[properos] first boot setup"
 
-# 标记当前槽启动成功，清零失败计数
-/usr/sbin/properos-bootctl mark-good 2>/dev/null || true
+# 启动确认已移到 properos-bootconfirm.timer（启动后 90 秒，由 properd 的
+# health 报告门控）。firstboot 只执行一次，不能承担「每次启动清零 tries」
+# 的职责，否则第 4 次正常启动就会被误判回滚。
+
+# 临时 /data（分区缺失、挂到 tmpfs）：只做最小初始化，避免每次启动都
+# chown -R / ssh-keygen / enable 服务（M7）。
+if [ -e /run/properos/ephemeral ] || [ "${PROPEROS_EPHEMERAL:-0}" = "1" ]; then
+    echo "[properos] ephemeral /data: minimal initialization"
+    mkdir -p /data/apps /data/.trash /data/home
+    chmod 0755 /data/apps
+    rm -f /data/.first-boot
+    echo "[properos] first boot done (ephemeral)"
+    exit 0
+fi
 
 # 应用与数据目录
 mkdir -p /data/apps /data/.trash /data/home
