@@ -52,10 +52,13 @@ static int resolve_data(char *out, size_t outlen)
         closedir(d);
     }
 
-    const char *cand[] = { "/dev/vda3", "/dev/sda3", "/dev/mmcblk0p3", "/dev/nvme0n1p3",
-                           "/dev/vdb3", "/dev/sdb3", "/dev/mmcblk1p3", "/dev/nvme1n1p3" };
-    for (size_t i = 0; i < ARRAY_LEN(cand); i++)
-        if (path_exists(cand[i])) { snprintf(out, outlen, "%s", cand[i]); return 0; }
+    /* 只认 PARTNAME=properos-data 与 /dev/disk/by-label/properos-data。
+     * 旧实现按 /dev/vda3 之类固定顺序兜底，多盘设备会把 U 盘当 /data，
+     * 用户数据落到错误介质（M8）。找不到就让调用方降级为 tmpfs。 */
+    if (path_exists("/dev/disk/by-label/properos-data")) {
+        snprintf(out, outlen, "%s", "/dev/disk/by-label/properos-data");
+        return 0;
+    }
     return -1;
 }
 
@@ -147,8 +150,10 @@ static int bind_over(const char *name)
         err("bind %s -> %s failed: %s", src, dst, strerror(errno));
         return -1;
     }
-    /* 递归标记，避免子挂载泄漏 */
-    mount(NULL, dst, NULL, MS_BIND | MS_REC, NULL);
+    /* 把整棵子树设为 private：MS_BIND|MS_REC 是对自身再做一次 bind，
+     * 并不会改变传播属性（M3）。 */
+    if (mount(NULL, dst, NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+        warn("cannot mark %s private: %s", dst, strerror(errno));
     dbg("writable layer over /%s", name);
     return 0;
 }
@@ -202,6 +207,38 @@ static char *shadow_rewrite_root(const char *data, const char *root_line)
     return out;
 }
 
+/* 备份放 /data/identity（0600 root:root），不再放在 /etc（C4）：
+ * /etc 下的 0644 备份等于把 root 哈希公开给本机任何用户。
+ * /data 不可用时退回旧路径，至少还能恢复密码。 */
+static void shadow_backup_path(char *out, size_t cap)
+{
+    char idir[PATH_MAX_LEN];
+    snprintf(idir, sizeof(idir), "%s/%s/identity", g_root, DATA_MNT);
+    if (mkdir_p(idir, 0700) == 0 && dir_exists(idir)) {
+        snprintf(out, cap, "%s/.root-shadow.bak", idir);
+
+        /* 迁移旧版 /etc/.properos-root-shadow（0644，C4）：不迁移的话，
+         * 升级前锁定的设备解锁时找不到备份，root 会一直保持锁定。 */
+        char legacy[PATH_MAX_LEN];
+        snprintf(legacy, sizeof(legacy), "%s/etc/.properos-root-shadow", g_root);
+        if (!file_exists(out) && file_exists(legacy)) {
+            char *s = read_file(legacy, NULL);
+            if (s) {
+                if (write_file_mode(out, s, strlen(s), 0600) == 0) unlink(legacy);
+                free(s);
+            }
+        }
+        return;
+    }
+    snprintf(out, cap, "%s/etc/.properos-root-shadow", g_root);
+}
+
+static mode_t file_mode_or(const char *path, mode_t def)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (st.st_mode & 07777) : def;
+}
+
 static void apply_lock_policy(int unlocked, const char *root)
 {
     char path[PATH_MAX_LEN];
@@ -218,48 +255,68 @@ static void apply_lock_policy(int unlocked, const char *root)
           "ExecStart=-/sbin/agetty --noclear %I $TERM\n";
     write_file(path, conf, strlen(conf));
 
-    /* 2) root 密码：锁定时替换为 !，解锁时恢复备份 */
+    /* 2) root 密码：锁定时替换为 !，解锁时恢复备份。
+     * 只在状态真正变化时原子改写；写前检查原文件，避免把被掉电截断的
+     * shadow 再写坏一次（H2）。备份权限 0600（C4）。 */
     char shadow[PATH_MAX_LEN], backup[PATH_MAX_LEN];
     snprintf(shadow, sizeof(shadow), "%s/etc/shadow", root);
-    snprintf(backup, sizeof(backup), "%s/etc/.properos-root-shadow", root);
+    shadow_backup_path(backup, sizeof(backup));
 
     size_t n = 0;
     char *data = read_file(shadow, &n);
     if (data) {
-        if (!unlocked) {
-            if (!file_exists(backup)) {
-                char *line = strstr(data, "root:");
-                if (line) {
-                    size_t len = strcspn(line, "\n");
-                    write_file(backup, line, len);
-                }
-            }
+        mode_t smode = file_mode_or(shadow, 0640);
+        if (n == 0 || !strstr(data, "root:")) {
+            warn("shadow looks truncated or malformed, refusing to rewrite it");
+        } else if (!unlocked) {
             char *line = strstr(data, "root:");
-            if (line) {
-                size_t len = strcspn(line, "\n");
-                char orig[PATH_MAX_LEN];
-                if (len >= sizeof(orig)) len = sizeof(orig) - 1;
-                memcpy(orig, line, len);
-                orig[len] = '\0';
+            size_t len = strcspn(line, "\n");
+            char orig[PATH_MAX_LEN];
+            if (len >= sizeof(orig)) len = sizeof(orig) - 1;
+            memcpy(orig, line, len);
+            orig[len] = '\0';
 
-                char locked[PATH_MAX_LEN];
-                build_locked_root_line(orig, locked, sizeof(locked));
+            char locked[PATH_MAX_LEN];
+            build_locked_root_line(orig, locked, sizeof(locked));
+
+            if (!strcmp(orig, locked)) {
+                dbg("root account already locked, skip shadow rewrite");
+            } else {
+                if (!file_exists(backup)) {
+                    if (write_file_mode(backup, orig, len, 0600) < 0)
+                        warn("cannot write shadow backup %s: %s", backup, strerror(errno));
+                    else
+                        chmod(backup, 0600);
+                }
                 char *out = shadow_rewrite_root(data, locked);
-                write_file(shadow, out, strlen(out));
+                if (write_file_atomic_mode(shadow, out, strlen(out), smode) < 0)
+                    err("failed to rewrite shadow: %s", strerror(errno));
+                else
+                    info("锁定态：已禁用 root 密码登录");
                 free(out);
-                info("锁定态：已禁用 root 密码登录");
             }
         } else if (file_exists(backup)) {
             char *bak = read_file(backup, NULL);
             if (bak) {
                 char line[PATH_MAX_LEN];
                 snprintf(line, sizeof(line), "%s", trim(bak));
-                char *out = shadow_rewrite_root(data, line);
-                write_file(shadow, out, strlen(out));
-                free(out);
+                char *cur = strstr(data, "root:");
+                size_t curlen = cur ? strcspn(cur, "\n") : 0;
+                int same = cur && curlen == strlen(line) && !strncmp(cur, line, curlen);
+                if (same) {
+                    dbg("root account already restored, skip shadow rewrite");
+                    unlink(backup);
+                } else {
+                    char *out = shadow_rewrite_root(data, line);
+                    if (write_file_atomic_mode(shadow, out, strlen(out), smode) < 0) {
+                        err("failed to restore shadow: %s", strerror(errno));
+                    } else {
+                        info("解锁态：已恢复 root 账户");
+                        unlink(backup);
+                    }
+                    free(out);
+                }
                 free(bak);
-                unlink(backup);
-                info("解锁态：已恢复 root 账户");
             }
         }
         free(data);
@@ -303,6 +360,11 @@ static int switch_root(void)
 
     for (size_t i = 0; i < ARRAY_LEN(mnts); i++) move_mnt(mnts[i]);
 
+    /* switch_root 前把页缓存刷盘（M4）：ProLoader 写入的 tries 计数、
+     * 以及这里的 shadow/boot.status 都必须落地，掉电后回滚计数才准确。 */
+    sync();
+    sync();
+
     if (mount(".", "/", NULL, MS_MOVE, NULL) < 0) {
         err("switch_root failed: %s", strerror(errno));
         return -1;
@@ -310,6 +372,65 @@ static int switch_root(void)
     if (chroot(".") < 0) return -1;
     chdir("/");
     return 0;
+}
+
+/* 用户态 confirm 写不了 ESP 时会留下 /data/.pending-confirm；
+ * 下次引导由 StBoot 用 PROPEROS_ESP 自行挂载 ESP 补写 tries=0。
+ * 这是「bootconfirm 失败 -> tries 永不清零 -> 误回滚」的兜底（§3.3）。 */
+static void settle_pending_confirm(void)
+{
+    char flag[PATH_MAX_LEN];
+    snprintf(flag, sizeof(flag), "%s/%s/.pending-confirm", g_root, DATA_MNT);
+
+    kvlist_t req;
+    if (kv_load(&req, flag) < 0) return;
+
+    const char *slot = kv_get(&req, "slot", "");
+    if (strcmp(slot, "a") && strcmp(slot, "b")) {
+        warn("ignoring malformed %s", flag);
+        kv_free(&req);
+        unlink(flag);
+        return;
+    }
+
+    const char *esp = getenv("PROPEROS_ESP");
+    if (!esp || !*esp) {
+        warn("pending confirmation for slot %s, but ESP is unknown", slot);
+        kv_free(&req);
+        return;
+    }
+
+    const char *mnt = "/run/esp-confirm";
+    mkdir_p(mnt, 0755);
+    if (mount(esp, mnt, "vfat", 0, "utf8") < 0) {
+        warn("cannot mount ESP to settle pending confirmation: %s", strerror(errno));
+        kv_free(&req);
+        return;
+    }
+
+    char state[PATH_MAX_LEN], key[32], epoch[32];
+    snprintf(state, sizeof(state), "%s/proloader/slotstate", mnt);
+    kvlist_t st;
+    if (kv_load(&st, state) == 0) {
+        snprintf(key, sizeof(key), "%s_tries", slot);
+        kv_set(&st, key, "0");
+        snprintf(key, sizeof(key), "%s_good", slot);
+        kv_set(&st, key, "1");
+        snprintf(key, sizeof(key), "%s_confirmed_epoch", slot);
+        snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
+        kv_set(&st, key, epoch);
+        kv_set(&st, "rescue_count", "0");
+        if (kv_save(&st, state) == 0) {
+            info("pending boot confirmation for slot %s applied", slot);
+            unlink(flag);
+        } else {
+            warn("failed to write slotstate while settling pending confirmation");
+        }
+        kv_free(&st);
+    }
+    sync();
+    umount2(mnt, MNT_DETACH);
+    kv_free(&req);
 }
 
 int main(int argc, char **argv)
@@ -334,7 +455,7 @@ int main(int argc, char **argv)
     char datamnt[PATH_MAX_LEN];
     snprintf(datamnt, sizeof(datamnt), "%s/%s", g_root, DATA_MNT);
 
-    int have_data = 0, have_datamnt = 0;
+    int have_data = 0, have_datamnt = 0, ephemeral = 0;
     if (resolve_data(datadev, sizeof(datadev)) == 0) {
         if (mkdir_p(datamnt, 0755) == 0 || dir_exists(datamnt)) {
             have_datamnt = 1;
@@ -350,13 +471,24 @@ int main(int argc, char **argv)
     }
 
     /* 数据分区不可用也不能让系统「看起来启动成功、实际每次都被回滚」：
-     * 用 tmpfs 顶上 /data，首启服务与 mark-good 仍能执行，只是掉电丢失。 */
+     * 用 tmpfs 顶上 /data，让首启服务仍能执行，只是掉电丢失。
+     * 此时设置 EPHEMERAL 标记，firstboot 只做最小初始化（M7）。 */
     if (!have_data && have_datamnt) {
         if (mount("tmpfs", datamnt, "tmpfs", MS_NOSUID | MS_NODEV,
                   "mode=0755,size=512m") == 0) {
             warn("using ephemeral /data (changes will be lost on reboot)");
             have_data = 1;
+            ephemeral = 1;
         }
+    }
+
+    /* 标记临时 /data：firstboot 每次启动都会看到 .first-boot，
+     * 必须跳过 chown -R / ssh-keygen 这类重操作（M7）。 */
+    if (ephemeral) {
+        setenv("PROPEROS_EPHEMERAL", "1", 1);
+        mkdir_p("/run/properos", 0755);
+        write_file("/run/properos/ephemeral", "1", 1);
+        chmod("/run/properos/ephemeral", 0644);
     }
 
     if (have_data) {
@@ -395,6 +527,9 @@ int main(int argc, char **argv)
                 if (id[0]) write_file(mid, id, 32);
             }
         }
+        /* 补写上次未落盘的启动确认（必须在 bind_over 之前，路径仍是真实 /data） */
+        settle_pending_confirm();
+
         if (ok_etc)  bind_over("etc");
         if (ok_var)  bind_over("var");
         if (ok_home) bind_over("home");
