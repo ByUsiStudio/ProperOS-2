@@ -4,6 +4,8 @@
  */
 #define _GNU_SOURCE
 #include "../common/properos.h"
+#include "../common/sha256.h"
+#include <sys/statvfs.h>
 
 #define ESP "/boot/efi"
 #define STATE ESP "/proloader/slotstate"
@@ -14,20 +16,25 @@ static void usage(void)
     printf("usage: properos-bootctl <command>\n\n");
     printf("  status              show A/B slot state\n");
     printf("  set-active <a|b>    select the slot for the next boot\n");
-    printf("  mark-good           mark current slot as good (clear failure count)\n");
+    printf("  confirm             confirm this boot (clear tries for the pending slot)\n");
+    printf("  mark-good           alias of confirm (kept for compatibility)\n");
     printf("  rollback            roll back to the other slot\n");
     printf("  sync                copy the active slot to the other slot (fill B)\n");
+    printf("  repair              rebuild SHA256SUMS and reset slot state\n");
 }
 
 static int ensure_esp(void)
 {
-    if (dir_exists(ESP "/proloader")) return 0;
+    /* 必须按 mountinfo 判断（H6）：ESP 未挂载但根分区残留
+     * /boot/efi/proloader 目录时，旧实现会读写假目录并「成功」。 */
+    if (mountinfo_mounted(ESP)) return 0;
     mkdir_p(ESP, 0755);
 
     /* udev 已建好链接时优先用 PARTLABEL；没有就静默跳过，
      * 否则 mount 会把 "Can't lookup blockdev" 打到内核日志里，很吓人。 */
     const char *cand[] = {
         "/dev/disk/by-partlabel/properos-esp",
+        "/dev/disk/by-label/PROPEROS",
         "/dev/vda1", "/dev/sda1", "/dev/mmcblk0p1",
         "/dev/nvme0n1p1", "/dev/vdb1",
     };
@@ -38,6 +45,11 @@ static int ensure_esp(void)
     return -1;
 }
 
+static int slot_name_ok(const char *s)
+{
+    return s && (!strcmp(s, "a") || !strcmp(s, "b"));
+}
+
 static int load(kvlist_t *st, kvlist_t *cfg)
 {
     if (ensure_esp() < 0) { err("cannot mount ESP at %s", ESP); return -1; }
@@ -46,7 +58,9 @@ static int load(kvlist_t *st, kvlist_t *cfg)
         kv_set(st, "active", "a");
         kv_set(st, "a_tries", "0");
         kv_set(st, "b_tries", "0");
+        kv_set(st, "rescue_count", "0");
     }
+    if (!kv_get(st, "rescue_count", NULL)) kv_set(st, "rescue_count", "0");
     if (kv_load(cfg, CONF) < 0) memset(cfg, 0, sizeof(*cfg));
     return 0;
 }
@@ -59,7 +73,10 @@ static int cmd_status(void)
     const char *active = kv_get(&st, "active", "a");
     printf("ProperOS %s - ProLoader slot state\n\n", PROPEROS_VERSION);
     printf("  active slot : %s\n", active);
+    printf("  pending     : %s (epoch %s)\n",
+           kv_get(&st, "pending_slot", "-"), kv_get(&st, "pending_epoch", "-"));
     printf("  last boot   : %s\n", kv_get(&st, "last_slot", "-"));
+    printf("  rescue count: %s\n", kv_get(&st, "rescue_count", "0"));
     printf("  max tries   : %s\n", kv_get(&cfg, "max_tries", "3"));
     printf("\n  %-4s %-8s %-8s %-8s\n", "slot", "tries", "good", "state");
     for (const char *s = "ab"; *s; s++) {
@@ -103,23 +120,62 @@ static int cmd_set(const char *slot)
     return rc == 0 ? 0 : 1;
 }
 
-static int cmd_mark_good(void)
+/* 确认本次启动：把 pending_slot 的未确认计数清零并标记 good。
+ * tries 的语义是「尚未被用户态确认的启动次数」，所以这是每次启动都要做的
+ * 动作，不再是 firstboot 的一次性行为（C1）。 */
+static int cmd_confirm(void)
 {
     kvlist_t st, cfg;
     if (load(&st, &cfg) < 0) return 1;
+
+    const char *pending = kv_get(&st, "pending_slot", NULL);
     const char *active = kv_get(&st, "active", "a");
-    char key[8];
-    snprintf(key, sizeof(key), "%s_tries", active);
-    kv_set(&st, key, "0");
-    snprintf(key, sizeof(key), "%s_good", active);
-    kv_set(&st, key, "1");
-    char epoch[32];
+    const char *slot = (pending && *pending) ? pending : active;
+    if (!slot_name_ok(slot)) {
+        err("invalid slot '%s' in slotstate", slot);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
+
+    char key[40], epoch[32];
     snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
+    snprintf(key, sizeof(key), "%s_tries", slot);
+    kv_set(&st, key, "0");
+    snprintf(key, sizeof(key), "%s_good", slot);
+    kv_set(&st, key, "1");
+    snprintf(key, sizeof(key), "%s_confirmed_epoch", slot);
+    kv_set(&st, key, epoch);
     kv_set(&st, "last_good_epoch", epoch);
-    int rc = kv_save(&st, STATE);
-    printf(rc == 0 ? "slot %s marked good\n" : "write failed\n", active);
+    kv_set(&st, "rescue_count", "0");
+
+    /* ESP 可能暂时不可写：重试 3 次，仍失败就留给下次引导由 StBoot 补写 */
+    int rc = -1;
+    for (int i = 0; i < 3; i++) {
+        rc = kv_save(&st, STATE);
+        if (rc == 0) break;
+        if (i < 2) {
+            warn("failed to write slot state (attempt %d/3), retrying", i + 1);
+            sleep(10);
+        }
+    }
+
+    if (rc != 0) {
+        char buf[128];
+        int n = snprintf(buf, sizeof(buf), "slot=%s\nepoch=%s\n", slot, epoch);
+        mkdir_p("/data", 0755);
+        if (write_file_atomic("/data/.pending-confirm", buf, (size_t)n) == 0) {
+            warn("slot state not updated; queued /data/.pending-confirm for next boot");
+            kv_free(&st); kv_free(&cfg);
+            return 0;
+        }
+        err("cannot confirm boot: both ESP and /data are unwritable");
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
+
+    printf("slot %s confirmed (tries cleared)\n", slot);
     kv_free(&st); kv_free(&cfg);
-    return rc == 0 ? 0 : 1;
+    return 0;
 }
 
 static int cmd_rollback(void)
@@ -141,20 +197,47 @@ static int cmd_rollback(void)
 }
 
 /* 把活动槽的内核/initramfs/校验和复制到另一槽，让 B 槽可用；
- * 这是 OTA 与手工「补槽」的共同底座。 */
+ * 这是 OTA 与手工「补槽」的共同底座。
+ * H4/H5：先做空间预检；只有全部文件都复制成功才标记 good。 */
 static int cmd_sync(void)
 {
     kvlist_t st, cfg;
     if (load(&st, &cfg) < 0) return 1;
 
     const char *active = kv_get(&st, "active", "a");
+    if (!slot_name_ok(active)) {
+        err("invalid active slot '%s'", active);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
     const char *other = strcmp(active, "a") ? "a" : "b";
     printf("sync slot %s -> %s\n", active, other);
 
     static const char *files[] = { "Image", "initramfs.img", "SHA256SUMS" };
+
+    /* 空间预检：ESP 剩余空间必须容纳全部源文件 + 2 MiB 余量 */
+    uint64_t need = 0;
+    for (size_t i = 0; i < ARRAY_LEN(files); i++) {
+        char src[PATH_MAX_LEN];
+        struct stat sb;
+        snprintf(src, sizeof(src), ESP "/slots/%s/%s", active, files[i]);
+        if (stat(src, &sb) == 0 && S_ISREG(sb.st_mode)) need += (uint64_t)sb.st_size;
+    }
+    struct statvfs vfs;
+    if (statvfs(ESP, &vfs) == 0) {
+        uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        if (avail < need + (2u << 20)) {
+            err("not enough space on ESP: need %llu MiB, available %llu MiB",
+                (unsigned long long)((need + (2u << 20)) >> 20),
+                (unsigned long long)(avail >> 20));
+            kv_free(&st); kv_free(&cfg);
+            return 1;
+        }
+    }
+
     int ok = 0, fail = 0;
     for (size_t i = 0; i < ARRAY_LEN(files); i++) {
-        char src[512], dst[512];
+        char src[PATH_MAX_LEN], dst[PATH_MAX_LEN];
         snprintf(src, sizeof(src), ESP "/slots/%s/%s", active, files[i]);
         snprintf(dst, sizeof(dst), ESP "/slots/%s/%s", other, files[i]);
         if (access(src, F_OK) != 0) {
@@ -171,13 +254,18 @@ static int cmd_sync(void)
         }
     }
 
-    if (ok == 0) {
-        err("nothing copied, slot %s stays empty", other);
+    char key[40];
+    if (fail != 0) {
+        /* 半残槽绝不能标 good：否则它会带着缺失的 initramfs 被切入，
+         * 还要再失败 max_tries 次才会回滚。 */
+        snprintf(key, sizeof(key), "%s_good", other);
+        kv_set(&st, key, "0");
+        kv_save(&st, STATE);
+        err("sync incomplete (%d ok, %d failed): slot %s left good=0", ok, fail, other);
         kv_free(&st); kv_free(&cfg);
         return 1;
     }
 
-    char key[8];
     snprintf(key, sizeof(key), "%s_good", other);
     kv_set(&st, key, "1");
     snprintf(key, sizeof(key), "%s_tries", other);
@@ -187,8 +275,68 @@ static int cmd_sync(void)
     snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
     kv_set(&st, "synced_epoch", epoch);
     int rc = kv_save(&st, STATE);
-    printf("\nslot %s is now bootable (%d file(s), %d skipped)\n", other, ok, fail);
+    printf("\nslot %s is now bootable (%d file(s))\n", other, ok);
     if (rc != 0) err("failed to update slot state");
+    kv_free(&st); kv_free(&cfg);
+    return rc == 0 ? 0 : 1;
+}
+
+/* 一键修复（L3）：重算活动槽的 SHA256SUMS 并重置槽状态。
+ * 只适用于 ESP 上的文件本身完整、只是清单或状态损坏的情况。 */
+static int cmd_repair(void)
+{
+    kvlist_t st, cfg;
+    if (load(&st, &cfg) < 0) return 1;
+
+    const char *active = kv_get(&st, "active", "a");
+    if (!slot_name_ok(active)) {
+        err("invalid active slot '%s'", active);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
+
+    static const char *files[] = { "Image", "initramfs.img" };
+    char out[1024];
+    size_t o = 0;
+    int n = 0;
+    for (size_t i = 0; i < ARRAY_LEN(files); i++) {
+        char path[PATH_MAX_LEN], hex[65];
+        snprintf(path, sizeof(path), ESP "/slots/%s/%s", active, files[i]);
+        if (!file_exists(path)) {
+            err("slot %s: %s is missing", active, files[i]);
+            continue;
+        }
+        if (sha256_file(path, hex) < 0) {
+            err("cannot hash %s", path);
+            continue;
+        }
+        o += (size_t)snprintf(out + o, sizeof(out) - o, "%s  %s\n", hex, files[i]);
+        n++;
+    }
+    if (n < (int)ARRAY_LEN(files)) {
+        err("repair aborted: slot %s is missing required files", active);
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
+
+    char sums[PATH_MAX_LEN];
+    snprintf(sums, sizeof(sums), ESP "/slots/%s/SHA256SUMS", active);
+    if (write_file_atomic(sums, out, o) < 0) {
+        err("cannot write %s: %s", sums, strerror(errno));
+        kv_free(&st); kv_free(&cfg);
+        return 1;
+    }
+
+    char key[40], epoch[32];
+    snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
+    snprintf(key, sizeof(key), "%s_tries", active);           kv_set(&st, key, "0");
+    snprintf(key, sizeof(key), "%s_good", active);            kv_set(&st, key, "1");
+    snprintf(key, sizeof(key), "%s_confirmed_epoch", active); kv_set(&st, key, epoch);
+    kv_set(&st, "pending_slot", active);
+    kv_set(&st, "rescue_count", "0");
+    int rc = kv_save(&st, STATE);
+    if (rc == 0) printf("slot %s repaired\n", active);
+    else         err("SHA256SUMS rebuilt, but slot state write failed");
     kv_free(&st); kv_free(&cfg);
     return rc == 0 ? 0 : 1;
 }
@@ -199,9 +347,11 @@ int main(int argc, char **argv)
     if (argc < 2 || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
     if (!strcmp(argv[1], "status")) return cmd_status();
     if (!strcmp(argv[1], "set-active") && argc >= 3) return cmd_set(argv[2]);
-    if (!strcmp(argv[1], "mark-good")) return cmd_mark_good();
+    if (!strcmp(argv[1], "confirm")) return cmd_confirm();
+    if (!strcmp(argv[1], "mark-good")) return cmd_confirm();
     if (!strcmp(argv[1], "rollback")) return cmd_rollback();
     if (!strcmp(argv[1], "sync")) return cmd_sync();
+    if (!strcmp(argv[1], "repair")) return cmd_repair();
     if (!strcmp(argv[1], "--version")) {
         printf("properos-bootctl %s (%s)\n", PROPEROS_VERSION, PROPEROS_VENDOR);
         return 0;
