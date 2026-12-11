@@ -76,6 +76,10 @@ enum {
 enum { PS_T_KEY = 1, PS_T_IVAL = 2, PS_T_STR = 3, PS_T_MASK = 4, PS_T_RAW = 5 };
 
 /* ---------- 属性键（与 pro_key 保持一致） ---------- */
+/* libpro.c 会先包含 libpro.h（其中定义了同名的 pro_key 枚举），
+ * 这里用宏保护，保证同一编译单元内只定义一次。 */
+#ifndef PRO_KEY_VALUES_DEFINED
+#define PRO_KEY_VALUES_DEFINED
 enum {
     PRO_BRIGHTNESS = 1,
     PRO_VOLUME,
@@ -93,6 +97,7 @@ enum {
 /* 电池状态取值（PRO_BATTERY_STATUS） */
 enum { PRO_BATT_UNKNOWN = 0, PRO_BATT_CHARGING = 1, PRO_BATT_DISCHARGING = 2,
        PRO_BATT_FULL = 3, PRO_BATT_NOT_CHARGING = 4 };
+#endif /* PRO_KEY_VALUES_DEFINED */
 
 /* ---------- 权限名（与 opcode 一一对应，未实现的权限不出现） ---------- */
 #define PERM_SYS_READ        "sys.read"

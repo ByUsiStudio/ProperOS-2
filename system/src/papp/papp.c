@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "../common/properos.h"
 #include "../common/sha256.h"
+#include "../common/libpro/libpro.h"
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -342,6 +343,20 @@ static int sandbox_exec(const char *id, const char *approot, const char *entry, 
             mount(NULL, dst, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_REC, NULL);
     }
 
+    /* ProSD 的 socket 必须进沙箱，否则应用拿不到任何系统属性（连不上即只读降级）。
+     * 只挂 /run/prosd 这一个子目录：/run/properos/unlocked 是 sudo-gate 的判据，
+     * 把整个 /run 挂进来没有必要，也扩大未来误挂的风险。 */
+    if (dir_exists("/run/prosd")) {
+        char rp[PATH_MAX_LEN];
+        snprintf(rp, sizeof(rp), "%s/run/prosd", root);
+        mkdir_p(rp, 0755);
+        if (mount("/run/prosd", rp, NULL, MS_BIND, NULL) < 0) {
+            warn("绑定 /run/prosd 失败: %s", strerror(errno));
+        } else {
+            mount(NULL, rp, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
+        }
+    }
+
     char proc[PATH_MAX_LEN], dev[PATH_MAX_LEN], tmp[PATH_MAX_LEN];
     snprintf(proc, sizeof(proc), "%s/proc", root);
     snprintf(dev, sizeof(dev), "%s/dev", root);
@@ -386,6 +401,15 @@ static int sandbox_exec(const char *id, const char *approot, const char *entry, 
     }
 
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+
+    /* 注册沙箱根：ProSD 只认 root inode 判定主体，不信任 app_id 字符串。
+     * 必须在 setuid(10000) 之前完成，否则 ProSD 会以「发送者不是 root」拒绝。 */
+    struct stat rst;
+    if (stat("/", &rst) == 0) {
+        if (pro_register(id, (uint64_t)rst.st_dev, (uint64_t)rst.st_ino) < 0)
+            warn("向 ProSD 注册应用沙箱失败: %s（应用将拿不到任何权限）", id);
+    }
+    pro_fini();
 
     /* 应用以非特权 uid 运行（必须在清空 capability 之前完成，否则 EPERM） */
     if (geteuid() == 0) {

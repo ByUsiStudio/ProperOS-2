@@ -20,7 +20,7 @@
 
 #define PS_JOB_MAX      16
 #define PS_JOB_OUT_MAX  4096
-#define PS_JOB_TIMEOUT  800
+#define JOB_TIMEOUT_MS  800
 
 typedef struct {
     int       used;
@@ -128,7 +128,7 @@ int job_spawn(char *const argv[], int timeout_ms, ps_job_cb cb, void *ud)
     j->used = 1;
     j->pid = pid;
     j->fd = fds[0];
-    j->deadline = ps_now_ms() + (timeout_ms > 0 ? timeout_ms : PS_JOB_TIMEOUT);
+    j->deadline = ps_now_ms() + (timeout_ms > 0 ? timeout_ms : JOB_TIMEOUT_MS);
     j->cb = cb;
     j->ud = ud;
 
@@ -229,7 +229,7 @@ int backend_volume_get(ps_job_cb cb, void *ud)
     if (!exe) return -1;
     char *argv[] = { (char *)exe, (char *)"get-volume",
                      (char *)"@DEFAULT_AUDIO_SINK@", NULL };
-    return job_spawn(argv, PS_JOB_TIMEOUT, cb, ud);
+    return job_spawn(argv, JOB_TIMEOUT_MS, cb, ud);
 }
 
 int backend_volume_set(int pct, ps_job_cb cb, void *ud)
@@ -242,7 +242,7 @@ int backend_volume_set(int pct, ps_job_cb cb, void *ud)
     snprintf(vol, sizeof(vol), "%.2f", (double)pct / 100.0);
     char *argv[] = { (char *)exe, (char *)"set-volume",
                      (char *)"@DEFAULT_AUDIO_SINK@", vol, NULL };
-    return job_spawn(argv, PS_JOB_TIMEOUT, cb, ud);
+    return job_spawn(argv, JOB_TIMEOUT_MS, cb, ud);
 }
 
 int backend_parse_volume(const char *out, size_t len, int64_t *pct)

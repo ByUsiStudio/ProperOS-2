@@ -642,7 +642,6 @@ static int op_sys_get_many(conn_t *c, uint32_t seq, const ps_args *args, const c
 
     ps_wr w;
     ps_wr_init(&w, PS_OK);
-    int n = 0;
     for (int key = PRO_BRIGHTNESS; key <= PRO_MODEL_ID; key++) {
         if (!(mask & (1ull << (key - 1)))) continue;
         int64_t val = 0;
@@ -657,9 +656,7 @@ static int op_sys_get_many(conn_t *c, uint32_t seq, const ps_args *args, const c
         }
         if (rc != PS_OK) continue;
         if (ps_wr_key(&w, (uint8_t)key, val) < 0) break;
-        n++;
     }
-    (void)n;
     if (w.overflow) ps_wr_init(&w, PS_EINTERNAL);
     conn_reply(c, seq, &w);
     return PS_OK;

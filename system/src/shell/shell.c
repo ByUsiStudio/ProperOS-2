@@ -20,6 +20,7 @@
 #include "input.h"
 #include "json.h"
 #include "zip.h"
+#include "../common/libpro/libpro.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -822,34 +823,6 @@ static void set_conf(const char *key, int v)
     if (fd >= 0) { (void)write(fd, out, used); close(fd); }
 }
 
-static void apply_brightness(int pct)
-{
-    DIR *d = opendir("/sys/class/backlight");
-    if (!d) return;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        if (de->d_name[0] == '.') continue;
-        char mp[256], bp[256];
-        snprintf(mp, sizeof(mp), "/sys/class/backlight/%s/max_brightness", de->d_name);
-        snprintf(bp, sizeof(bp), "/sys/class/backlight/%s/brightness", de->d_name);
-        size_t l = 0;
-        char *t = read_text(mp, &l);
-        if (!t) continue;
-        int max = atoi(t);
-        free(t);
-        if (max <= 0) continue;
-        int v = max * pct / 100;
-        int fd = open(bp, O_WRONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            char s[16];
-            int n = snprintf(s, sizeof(s), "%d\n", v);
-            (void)write(fd, s, (size_t)n);
-            close(fd);
-        }
-    }
-    closedir(d);
-}
-
 static void draw_slider_row(const char *icon, int x, int y, int w, int *val, const char *key)
 {
     gfx_icon(&D.g, icon, x, y + 2, 20, 0xC9D1E0);
@@ -874,8 +847,15 @@ static void draw_slider_row(const char *icon, int x, int y, int w, int *val, con
         if (nv > 100) nv = 100;
         if (nv != *val) {
             *val = nv;
-            set_conf(key, nv);
-            if (!strcmp(key, "brightness")) apply_brightness(nv);
+            /* 亮度/音量是硬件真值，只有一个写者（ProSD），不再落 system.conf，
+             * 否则会出现「配置写 60 / 硬件实际 40」的两套真值。 */
+            if (!strcmp(key, "brightness")) {
+                if (pro_set_int(PRO_BRIGHTNESS, nv) < 0) set_conf(key, nv);
+            } else if (!strcmp(key, "volume")) {
+                if (pro_set_int(PRO_VOLUME, nv) < 0) set_conf(key, nv);
+            } else {
+                set_conf(key, nv);
+            }
         }
     }
 }
@@ -1046,7 +1026,7 @@ static void load_settings(void)
     static const struct { const char *k; int def; } seeds[] = {
         { "wifi", 1 }, { "bt", 0 }, { "dnd", 0 }, { "airplane", 0 },
         { "auto_rotate", 1 }, { "battery_saver", 0 }, { "dark", 0 },
-        { "brightness", 70 }, { "volume", 65 }, { "timeout", 30 },
+        { "timeout", 30 },
     };
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++)
         if (!conf_get(seeds[i].k, v, sizeof(v))) set_conf(seeds[i].k, seeds[i].def);
@@ -1058,8 +1038,13 @@ static void load_settings(void)
             D.wall = NULL;
         }
     }
-    D.brightness = conf_int("brightness", 70);
-    D.volume = conf_int("volume", 65);
+    /* 亮度/音量的真值在硬件层（sysfs / wpctl），只问 ProSD；
+     * 不可用时才回落到旧的 system.conf，绝不写回两套真值。 */
+    int iv = 0;
+    if (pro_get_int(PRO_BRIGHTNESS, &iv) == 0) D.brightness = iv;
+    else D.brightness = conf_int("brightness", 70);
+    if (pro_get_int(PRO_VOLUME, &iv) == 0) D.volume = iv;
+    else D.volume = conf_int("volume", 65);
     D.wifi_on = conf_int("wifi", 1);
     D.bt_on = conf_int("bt", 0);
     D.dnd_on = conf_int("dnd", 0);
@@ -1267,6 +1252,10 @@ int main(int argc, char **argv)
     }
     D.W = D.g.w;
     D.H = D.g.h;
+
+    /* 系统属性/权限统一走 ProSD（libpro）。ProSD 不可用时返回 1，
+     * 读会回落到旧配置文件，写不再假装成功。 */
+    pro_init("properos-shell");
 
     /* 系统设置 */
     load_settings();
