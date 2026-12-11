@@ -848,14 +848,11 @@ static void draw_slider_row(const char *icon, int x, int y, int w, int *val, con
         if (nv != *val) {
             *val = nv;
             /* 亮度/音量是硬件真值，只有一个写者（ProSD），不再落 system.conf，
-             * 否则会出现「配置写 60 / 硬件实际 40」的两套真值。 */
-            if (!strcmp(key, "brightness")) {
-                if (pro_set_int(PRO_BRIGHTNESS, nv) < 0) set_conf(key, nv);
-            } else if (!strcmp(key, "volume")) {
-                if (pro_set_int(PRO_VOLUME, nv) < 0) set_conf(key, nv);
-            } else {
-                set_conf(key, nv);
-            }
+             * 否则会出现「配置写 60 / 硬件实际 40」的两套真值。
+             * ProSD 不可用时保持只读，不做直写 sysfs 的降级（绝不伪造成功）。 */
+            if (!strcmp(key, "brightness")) pro_set_int(PRO_BRIGHTNESS, nv);
+            else if (!strcmp(key, "volume")) pro_set_int(PRO_VOLUME, nv);
+            else set_conf(key, nv);
         }
     }
 }

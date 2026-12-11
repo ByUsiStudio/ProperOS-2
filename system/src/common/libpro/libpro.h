@@ -31,6 +31,9 @@ typedef enum {
     PRO_ECOOLDOWN = 9
 } pro_err;
 
+/* 与 prosd.h 共用同一套键值；先定义保护宏，避免 libpro.c 里重复定义 */
+#define PRO_KEY_VALUES_DEFINED 1
+
 typedef enum {
     PRO_BRIGHTNESS = 1,
     PRO_VOLUME,
