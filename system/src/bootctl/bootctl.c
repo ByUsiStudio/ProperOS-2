@@ -236,6 +236,7 @@ static int cmd_sync(void)
     printf("sync slot %s -> %s\n", active, other);
 
     static const char *files[] = { "Image", "initramfs.img", "SHA256SUMS" };
+    static const char *sigfile = "SHA256SUMS.sig";
 
     /* 空间预检：ESP 剩余空间必须容纳全部源文件 + 2 MiB 余量 */
     uint64_t need = 0;
@@ -243,6 +244,12 @@ static int cmd_sync(void)
         char src[PATH_MAX_LEN];
         struct stat sb;
         snprintf(src, sizeof(src), ESP "/slots/%s/%s", active, files[i]);
+        if (stat(src, &sb) == 0 && S_ISREG(sb.st_mode)) need += (uint64_t)sb.st_size;
+    }
+    {
+        char src[PATH_MAX_LEN];
+        struct stat sb;
+        snprintf(src, sizeof(src), ESP "/slots/%s/%s", active, sigfile);
         if (stat(src, &sb) == 0 && S_ISREG(sb.st_mode)) need += (uint64_t)sb.st_size;
     }
     struct statvfs vfs;
@@ -277,6 +284,22 @@ static int cmd_sync(void)
     }
 
     char key[40];
+    /* 清单与签名必须成对复制：目标槽有清单无签名时，require_sig=1 下会直接校验失败 */
+    char sigsrc[PATH_MAX_LEN], sigdst[PATH_MAX_LEN];
+    snprintf(sigsrc, sizeof(sigsrc), ESP "/slots/%s/%s", active, sigfile);
+    snprintf(sigdst, sizeof(sigdst), ESP "/slots/%s/%s", other, sigfile);
+    if (file_exists(sigsrc)) {
+        if (copy_file(sigsrc, sigdst, 0644) == 0) {
+            printf("  ok    %-14s\n", sigfile);
+            ok++;
+        } else {
+            printf("  FAIL  %-14s\n", sigfile);
+            fail++;
+        }
+    } else {
+        unlink(sigdst);              /* 源槽无签名时不能留下目标槽的旧签名 */
+    }
+
     if (fail != 0) {
         /* 半残槽绝不能标 good：否则它会带着缺失的 initramfs 被切入，
          * 还要再失败 max_tries 次才会回滚。 */
