@@ -14,6 +14,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+
+/* TweetNaCl 原实现大量使用 int 计数与宏循环，-Wextra 下会有符号比较告警；
+ * 这是上游代码，保持逐字节一致，避免为了消警告改动密码学实现。 */
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
+
 #define FOR(i,n) for (i = 0;i < n;++i)
 #define sv static void
 
