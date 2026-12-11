@@ -26,10 +26,23 @@ log "准备 ESP 内容"
 mkdir -p "$STAGE/esp"/{EFI/BOOT,boot/grub,slots/a,slots/b,proloader}
 cp -f "$REPO/overlay/usr/lib/properos/boot/BOOTAA64.EFI" "$STAGE/esp/EFI/BOOT/BOOTAA64.EFI"
 # 两个槽都要填满：只填 A 槽时，A 一旦校验失败或超过 tries 备槽就是空的（H9）
+# 清单与签名由 20-rootfs.sh 生成（proloader-SHA256SUMS[.sig]），这里只负责搬运，
+# 保证镜像里的校验和与被签名的那一份逐字节一致。
+SUMS_SRC="$ROOT/boot/proloader-SHA256SUMS"
+REQUIRE_SIG=0
+[ -f "$SUMS_SRC.sig" ] && REQUIRE_SIG=1
 for slot in a b; do
     cp -f "$DIST/kernel/Image-properos-25.0.0" "$STAGE/esp/slots/$slot/Image"
     cp -f "$ROOT/boot/initramfs-properos.img" "$STAGE/esp/slots/$slot/initramfs.img"
-    ( cd "$STAGE/esp/slots/$slot" && sha256sum Image initramfs.img > SHA256SUMS )
+    if [ -f "$SUMS_SRC" ]; then
+        cp -f "$SUMS_SRC" "$STAGE/esp/slots/$slot/SHA256SUMS"
+        if [ "$REQUIRE_SIG" = 1 ]; then
+            cp -f "$SUMS_SRC.sig" "$STAGE/esp/slots/$slot/SHA256SUMS.sig"
+        fi
+    else
+        warn "缺少 $SUMS_SRC：槽 $slot 只生成未签名清单（ProLoader 只做 SHA-256）"
+        ( cd "$STAGE/esp/slots/$slot" && sha256sum Image initramfs.img > SHA256SUMS )
+    fi
 done
 
 # 可选设备树：真机（U-Boot / 无 UEFI 内建 DTB 的板子）用 PROPEROS_DTB 指定
@@ -76,6 +89,7 @@ slots=a,b
 default_slot=a
 max_tries=3
 verify=1
+require_sig=$REQUIRE_SIG
 splash_message=ProperOS 25.0.0 Mobile · ByUsi Studio
 system_partuuid=$SYS_PARTUUID
 data_partuuid=$DATA_PARTUUID

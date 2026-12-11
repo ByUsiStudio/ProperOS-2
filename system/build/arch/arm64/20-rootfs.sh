@@ -96,6 +96,21 @@ rm -f "$ROOT"/usr/share/applications/properos-*.desktop
 # 组件源码与工具脚本统一成 LF：dpkg-shim / deb2ppkg / 各 .desktop 会原样装进
 # 目标系统，CRLF 会让它们首行解析失败或带出尾随 \r。
 lf_fix "$REPO/src" "$REPO/tools"
+
+# 引导签名密钥（M3/L1）：公钥必须以 hex 头文件形式在 make 之前就位，
+# 否则 ProLoader 编译时拿不到 PROPEROS_BOOT_PUBKEY。-j 并行下先单独构建
+# prosign（构建机本地编译器），再生成密钥，最后才编译整套组件。
+log "准备引导签名密钥"
+mkdir -p "$WORK/keys" "$REPO/src/build/arm64"
+make -C "$REPO/src" ARCH=arm64 -s build/host/prosign
+BOOT_KEY="$WORK/keys/boot.key"
+if [ ! -f "$BOOT_KEY" ]; then
+    "$REPO/src/build/host/prosign" keygen "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+else
+    "$REPO/src/build/host/prosign" pubkey "$BOOT_KEY" > "$REPO/src/build/arm64/boot_pubkey.hex"
+fi
+chmod 0600 "$BOOT_KEY"
+
 make -C "$REPO/src" ARCH=arm64 -s -j"$JOBS"
 make -C "$REPO/src" ARCH=arm64 install DESTDIR="$ROOT"
 
@@ -186,6 +201,22 @@ install -Dm644 "$DIST/kernel/config-25.0.0-properos-arm64" "$ROOT/boot/config-25
 
 bash "$REPO/build/arch/arm64/30-initramfs.sh"
 install -Dm644 "$WORK/initramfs-arm64.cpio.gz" "$ROOT/boot/initramfs-properos.img"
+
+# 引导产物签名（M3）：清单与签名的文件名固定为 slot 内的 Image / initramfs.img；
+# 40-image.sh 与 installer 直接复用这两份文件，避免各处重复计算导致不一致。
+log "签名引导产物（Ed25519）"
+SIGDIR="$WORK/boot-sign"
+rm -rf "$SIGDIR"; mkdir -p "$SIGDIR"
+cp -f "$DIST/kernel/Image-properos-25.0.0" "$SIGDIR/Image"
+cp -f "$WORK/initramfs-arm64.cpio.gz" "$SIGDIR/initramfs.img"
+( cd "$SIGDIR" && sha256sum Image initramfs.img > SHA256SUMS )
+if [ -f "$BOOT_KEY" ]; then
+    "$REPO/src/build/host/prosign" sign "$BOOT_KEY" "$SIGDIR/SHA256SUMS" "$SIGDIR/SHA256SUMS.sig"
+    install -Dm644 "$SIGDIR/SHA256SUMS"     "$ROOT/boot/proloader-SHA256SUMS"
+    install -Dm644 "$SIGDIR/SHA256SUMS.sig" "$ROOT/boot/proloader-SHA256SUMS.sig"
+else
+    warn "未生成引导签名私钥：ProLoader 只做 SHA-256 完整性校验"
+fi
 
 log "系统默认设置"
 echo properos > "$ROOT/etc/hostname"

@@ -392,14 +392,39 @@ setup_boot_files() {
 
     # 两个槽都必须在安装时填满。旧实现只填 A 槽，A 一旦校验失败或超过
     # tries，备槽没有内核 -> 只能进救援模式（H9）。
+    # 清单/签名优先复用 live 系统 /boot 里的已签名版本（M3）：内容与内核
+    # 一致，还能让 ProLoader 验签；缺失时退回现场重算并关闭 require_sig。
+    local sums_src="/boot/proloader-SHA256SUMS"
+    local require_sig=0
+    [ -f "$sums_src.sig" ] && require_sig=1
     local slot slot_dir
     for slot in a b; do
         slot_dir="$ESP_MNT/slots/$slot"
         mkdir -p "$slot_dir"
         cp -f "$kimg" "$slot_dir/Image"
         cp -f "$initrd" "$slot_dir/initramfs.img"
-        ( cd "$slot_dir" && sha256sum Image initramfs.img > SHA256SUMS )
+        if [ -f "$sums_src" ]; then
+            cp -f "$sums_src" "$slot_dir/SHA256SUMS"
+            if [ "$require_sig" = 1 ]; then
+                cp -f "$sums_src.sig" "$slot_dir/SHA256SUMS.sig"
+            else
+                rm -f "$slot_dir/SHA256SUMS.sig"
+            fi
+        else
+            c_warn "未找到 $sums_src：槽 $slot 只生成未签名清单"
+            ( cd "$slot_dir" && sha256sum Image initramfs.img > SHA256SUMS )
+            rm -f "$slot_dir/SHA256SUMS.sig"
+        fi
     done
+
+    # 系统内保留一份，便于 bootctl repair / 下次安装复用
+    mkdir -p "$MNT/boot"
+    if [ -f "$sums_src" ]; then
+        cp -f "$sums_src" "$MNT/boot/proloader-SHA256SUMS"
+        if [ "$require_sig" = 1 ]; then
+            cp -f "$sums_src.sig" "$MNT/boot/proloader-SHA256SUMS.sig"
+        fi
+    fi
 
     # 系统内保留一份，便于 bootctl 升级/救援
     mkdir -p "$MNT/boot"
@@ -420,6 +445,7 @@ slots=a,b
 default_slot=a
 max_tries=3
 verify=1
+require_sig=$require_sig
 splash_message=ProperOS 25.0.0 Mobile - ByUsi Studio
 system_partuuid=$sys_partuuid
 data_partuuid=$data_partuuid

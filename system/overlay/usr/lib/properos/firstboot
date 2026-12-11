@@ -8,6 +8,16 @@ echo "[properos] first boot setup"
 # health 报告门控）。firstboot 只执行一次，不能承担「每次启动清零 tries」
 # 的职责，否则第 4 次正常启动就会被误判回滚。
 
+# 安全模式（/data 布局版本高于本系统支持）：只做最小初始化，不 chown -R、
+# 不生成 SSH 主机密钥，避免旧系统改写新格式数据（H8）。由 StBoot 写入标记。
+if [ -e /run/properos/safe-mode ] || [ "${PROPEROS_SAFE:-0}" = "1" ]; then
+    echo "[properos] safe mode: minimal initialization"
+    mkdir -p /data/.trash
+    rm -f /data/.first-boot
+    echo "[properos] first boot done (safe mode)"
+    exit 0
+fi
+
 # 临时 /data（分区缺失、挂到 tmpfs）：只做最小初始化，避免每次启动都
 # chown -R / ssh-keygen / enable 服务（M7）。
 if [ -e /run/properos/ephemeral ] || [ "${PROPEROS_EPHEMERAL:-0}" = "1" ]; then

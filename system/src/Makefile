@@ -10,6 +10,8 @@ endif
 CC      := $(CROSS)gcc
 STRIP   := $(CROSS)strip
 AR      := $(CROSS)ar
+# 构建机本地编译器：prosign 必须在构建机执行，不能用交叉编译器
+HOSTCC  ?= cc
 
 CFLAGS  := -O2 -static -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
            -Wno-misleading-indentation -Wno-format-truncation \
@@ -20,6 +22,13 @@ BIN := build/$(ARCH)
 COMMON := common/util.c common/sha256.c
 UNLOCK_RECORD := common/unlock_record.c
 INCS   := -Icommon
+
+# 引导产物验签（M3/L1）：构建期把公钥 hex 编进 ProLoader。
+# 文件由 20-rootfs.sh 在 make 之前生成；缺失时只做 SHA-256 完整性校验。
+BOOT_PUBKEY := $(strip $(shell cat $(BIN)/boot_pubkey.hex 2>/dev/null))
+ifneq ($(BOOT_PUBKEY),)
+CFLAGS += -DPROPEROS_BOOT_PUBKEY=\"$(BOOT_PUBKEY)\"
+endif
 
 # libpro：ProSD 客户端库（应用唯一入口），产出 libpro.a 与安装用头文件
 LIBPRO_HDR := common/libpro/libpro.h
@@ -67,7 +76,7 @@ all: $(TARGETS)
 $(BIN):
 	mkdir -p $@
 
-$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) $(COMMON) | $(BIN)
+$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) common/ed25519.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
 
 $(BIN)/stboot: stboot/stboot.c $(COMMON) | $(BIN)
@@ -97,11 +106,23 @@ $(BIN)/papp: papp/papp.c $(LIBPRO) $(COMMON) | $(BIN)
 $(BIN)/ppkg: ppkg/ppkg.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
 
-$(BIN)/properos-bootctl: bootctl/bootctl.c $(COMMON) | $(BIN)
+$(BIN)/properos-bootctl: bootctl/bootctl.c common/ed25519.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
 
 $(BIN)/sudo-gate: sudo-gate/sudo_gate.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# 构建机工具：prosign 负责生成引导签名密钥并签 SHA256SUMS。
+# 20-rootfs.sh 必须在 make 之前先生成公钥头文件，所以单独暴露目标。
+HOSTBIN := build/host
+
+$(HOSTBIN):
+	mkdir -p $@
+
+$(HOSTBIN)/prosign: tools/prosign.c common/ed25519.c common/ed25519.h | $(HOSTBIN)
+	$(HOSTCC) -O2 -std=gnu11 -Wall -Wextra -o $@ tools/prosign.c common/ed25519.c
+
+host-tools: $(HOSTBIN)/prosign
 
 # 原生 .ppkg 应用（无 JSON UI）：apps-native/<名字>/main.c → build/<arch>/<名字>-native
 NATIVE_NAMES := $(notdir $(patsubst %/main.c,%,$(wildcard ../apps-native/*/main.c)))
@@ -187,4 +208,4 @@ test:
 clean:
 	rm -rf build tests/build
 
-.PHONY: all install clean apps test native-apps
+.PHONY: all install clean apps test native-apps host-tools
