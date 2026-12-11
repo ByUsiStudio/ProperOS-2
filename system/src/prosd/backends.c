@@ -51,29 +51,41 @@ int job_count(void)
 }
 
 /* 有界回收：EOF 已到意味着子进程极可能已退出，最多等 50ms，
- * 仍不退出就 SIGKILL，绝不让主循环无限等一个僵死子进程。 */
-static void reap_bounded(pid_t pid)
+ * 仍不退出就 SIGKILL，绝不让主循环无限等一个僵死子进程。
+ * 返回 0 表示成功退出，其它为退出码或 128+信号。 */
+static int reap_status(pid_t pid)
 {
     int st = 0;
     for (int i = 0; i < 50; i++) {
         pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid || r < 0) return;
+        if (r == pid) {
+            if (WIFEXITED(st)) return WEXITSTATUS(st);
+            if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+            return 0;
+        }
+        if (r < 0) return -1;
         struct timespec ts = { 0, 1000000L };
         nanosleep(&ts, NULL);
     }
     kill(pid, SIGKILL);
     waitpid(pid, &st, 0);
+    return -1;
 }
 
-static void job_release(job_t *j)
+static void job_cleanup(job_t *j)
 {
     if (j->fd >= 0) {
         epoll_ctl(g_epfd, EPOLL_CTL_DEL, j->fd, NULL);
         close(j->fd);
+        j->fd = -1;
     }
-    if (j->pid > 0) reap_bounded(j->pid);
+}
+
+static void job_release(job_t *j)
+{
+    job_cleanup(j);
+    if (j->pid > 0) reap_status(j->pid);
     j->used = 0;
-    j->fd = -1;
     j->pid = -1;
     j->len = 0;
     j->cb = NULL;
@@ -140,8 +152,15 @@ static void job_finish(job_t *j)
     if (len) memcpy(out, j->out, len);
     out[len] = '\0';
 
-    job_release(j);
-    if (cb) cb(0, out, len, ud);
+    job_cleanup(j);
+    int rc = j->pid > 0 ? reap_status(j->pid) : -1;
+    j->used = 0;
+    j->pid = -1;
+    j->len = 0;
+    j->cb = NULL;
+    j->ud = NULL;
+
+    if (cb) cb(rc, out, len, ud);
 }
 
 void job_on_event(int fd, uint32_t events)
