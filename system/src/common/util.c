@@ -126,8 +126,15 @@ char *read_file(const char *path, size_t *len_out)
 
 int write_file(const char *path, const char *data, size_t len)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    return write_file_mode(path, data, len, 0644);
+}
+
+int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0) return -1;
+    /* open() 的 mode 会被 umask 削掉，敏感文件必须显式 fchmod 回目标权限 */
+    if (fchmod(fd, mode) < 0) { close(fd); return -1; }
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
@@ -143,13 +150,19 @@ int write_file(const char *path, const char *data, size_t len)
 
 int write_file_atomic(const char *path, const char *data, size_t len)
 {
+    return write_file_atomic_mode(path, data, len, 0644);
+}
+
+int write_file_atomic_mode(const char *path, const char *data, size_t len, mode_t mode)
+{
     char tmp[PATH_MAX_LEN];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
 
     /* 自己打开而不是复用 write_file：需要在 rename 之前 fsync，
      * 否则掉电后可能留下 0 字节的 slotstate / 配置文件。 */
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0) return -1;
+    if (fchmod(fd, mode) < 0) { close(fd); unlink(tmp); return -1; }
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
@@ -409,6 +422,46 @@ int mount_ensure(const char *src, const char *target, const char *fstype,
         return -1;
     }
     return 0;
+}
+
+int mount_remount(const char *target, unsigned long flags, const char *data)
+{
+    /* 第一次不带 fstype：内核按现有超级块处理；部分 vfat 内核要求显式
+     * fstype，失败后再以 "vfat" 重试一次。 */
+    if (mount(NULL, target, NULL, MS_REMOUNT | flags, data) == 0) return 0;
+    if (mount("none", target, "vfat", MS_REMOUNT | flags, data) == 0) return 0;
+    return -1;
+}
+
+/* 读 /proc/self/mountinfo 第 5 个字段（挂载点）判断是否已挂载。
+ * 路径里的空格会被转义成 \040，我们的挂载点不含空格，故不做反转义。 */
+int mountinfo_mounted(const char *target)
+{
+    FILE *f = fopen("/proc/self/mountinfo", "re");
+    if (!f) return is_mountpoint(target);
+
+    char line[4096];
+    int found = 0;
+    while (!found && fgets(line, sizeof(line), f)) {
+        char *p = line;
+        int field = 0;
+        while (*p && !found) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            char *start = p;
+            while (*p && *p != ' ') p++;
+            if (++field == 5) {
+                size_t n = (size_t)(p - start);
+                char mp[PATH_MAX_LEN];
+                if (n >= sizeof(mp)) n = sizeof(mp) - 1;
+                memcpy(mp, start, n);
+                mp[n] = '\0';
+                if (!strcmp(mp, target)) found = 1;
+            }
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 int umount_all(const char *target)

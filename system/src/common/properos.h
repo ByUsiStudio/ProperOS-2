@@ -54,7 +54,10 @@ char *xasprintf(const char *fmt, ...);
 /* ---------- 文件 ---------- */
 char *read_file(const char *path, size_t *len_out);   /* 失败返回 NULL */
 int   write_file(const char *path, const char *data, size_t len);
+/* 显式 mode：调用方需要 0600 的密钥/哈希文件时不能用固定 0644 的 write_file */
+int   write_file_mode(const char *path, const char *data, size_t len, mode_t mode);
 int   write_file_atomic(const char *path, const char *data, size_t len);
+int   write_file_atomic_mode(const char *path, const char *data, size_t len, mode_t mode);
 int   file_exists(const char *path);
 int   dir_exists(const char *path);
 int   path_exists(const char *path);   /* 任意类型，含块设备节点 */
@@ -89,8 +92,13 @@ int run_shell(const char *cmd);
 /* ---------- 挂载辅助 ---------- */
 int mount_ensure(const char *src, const char *target, const char *fstype,
                  unsigned long flags, const char *data);
+/* 重新挂载已挂载点（用于 ESP 的 ro <-> rw 切换）；flags 不含 MS_REMOUNT */
+int mount_remount(const char *target, unsigned long flags, const char *data);
 int umount_all(const char *target);
 int is_mountpoint(const char *path);
+/* 以 /proc/self/mountinfo 为准判断挂载状态：
+ * 目录存在不代表已挂载（H6），st_dev 比较对 bind mount 也会误判。 */
+int mountinfo_mounted(const char *target);
 int wait_for_path(const char *path, int timeout_ms);
 
 /* ---------- 设备标识 ---------- */

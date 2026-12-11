@@ -137,30 +137,6 @@ static int dev_by_partuuid(const char *uuid, char *out, size_t outlen)
     return found;
 }
 
-/* 等待任意真实磁盘出现。旧实现只认 sda/vda/mmcblk0/nvme0n1，
- * 真机上 eMMC 变成 mmcblk1、第二块盘 sdb/vdb 时会误报「没有块设备」。 */
-static int wait_block_devices(void)
-{
-    for (int i = 0; i < 100; i++) {
-        DIR *d = opendir("/sys/class/block");
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d))) {
-                const char *n = de->d_name;
-                if (n[0] == '.') continue;
-                if (!strncmp(n, "loop", 4) || !strncmp(n, "ram", 3) ||
-                    !strncmp(n, "zram", 4) || !strncmp(n, "nbd", 3))
-                    continue;
-                closedir(d);
-                return 0;
-            }
-            closedir(d);
-        }
-        sleep_ms(100);
-    }
-    return -1;
-}
-
 static int setup_pseudo_fs(void)
 {
     mkdir_p("/proc", 0555); mkdir_p("/sys", 0555);
@@ -191,7 +167,52 @@ static const char *slot_other(const char *slot)
     return strcmp(slot, "a") ? "a" : "b";
 }
 
-/* 校验 /esp/slots/<slot>/SHA256SUMS 中列出的全部文件 */
+/* 槽名白名单：cmdline 与 slotstate 里的槽名只能是 a/b。
+ * 放任任意字符串会污染 slotstate 键名（<slot>_tries 等）。 */
+static int slot_valid(const char *s)
+{
+    return s && (!strcmp(s, "a") || !strcmp(s, "b"));
+}
+
+static int is_hex64(const char *s)
+{
+    if (strlen(s) != 64) return 0;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/* 清单里的文件名白名单：只允许 [A-Za-z0-9._/-]，且不能以 / 开头、
+ * 不能含 ".."、不能出现空段。否则 name=../../etc/passwd 会让校验
+ * 读取 ESP 之外的文件。 */
+static int sums_path_ok(const char *name)
+{
+    if (!name || !*name || name[0] == '/') return 0;
+    if (strstr(name, "..")) return 0;
+    const char *seg = name;
+    for (const char *p = name; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c == '/') {
+            if (p == seg) return 0;          /* 空段（"a//b" 或结尾 "/"） */
+            if (c == '\0') break;
+            seg = p + 1;
+            continue;
+        }
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+/* 校验 /esp/slots/<slot>/SHA256SUMS 中列出的全部文件。
+ * 收紧规则（C5/M1）：
+ *   - 清单必须包含 Image 与 initramfs.img；
+ *   - 文件名走白名单，拒绝路径穿越；
+ *   - 行数上限 64、单行上限 512 字节、哈希必须是 64 位十六进制。 */
 static int verify_slot(const char *slot, char *reason, size_t reasonlen)
 {
     if (!parse_bool(kv_get(&g_cfg, "verify", "1"), 1)) {
@@ -208,14 +229,36 @@ static int verify_slot(const char *slot, char *reason, size_t reasonlen)
         return -1;
     }
 
-    int rc = 0, checked = 0;
+    int rc = 0, checked = 0, lineno = 0;
+    int have_image = 0, have_initrd = 0;
     char *save = NULL;
     for (char *line = strtok_r(data, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char *s = trim(line);
         if (!*s || *s == '#') continue;
+        if (++lineno > 64) {
+            snprintf(reason, reasonlen, "SHA256SUMS has too many lines");
+            rc = -1;
+            break;
+        }
+        if (strlen(s) > 512) {
+            snprintf(reason, reasonlen, "SHA256SUMS line too long");
+            rc = -1;
+            break;
+        }
         char expect[65], name[256];
         if (sscanf(s, "%64s %255s", expect, name) != 2) continue;
         if (name[0] == '*') memmove(name, name + 1, strlen(name));
+
+        if (!is_hex64(expect)) {
+            snprintf(reason, reasonlen, "invalid checksum for %s", name);
+            rc = -1;
+            break;
+        }
+        if (!sums_path_ok(name)) {
+            snprintf(reason, reasonlen, "illegal path in SHA256SUMS: %s", name);
+            rc = -1;
+            break;
+        }
 
         char file[PATH_MAX_LEN];
         snprintf(file, sizeof(file), ESP_MNT "/slots/%s/%s", slot, name);
@@ -230,11 +273,18 @@ static int verify_slot(const char *slot, char *reason, size_t reasonlen)
             rc = -1;
             break;
         }
+        if (!strcmp(name, "Image")) have_image = 1;
+        else if (!strcmp(name, "initramfs.img")) have_initrd = 1;
         checked++;
     }
     free(data);
     if (rc == 0 && checked == 0) {
         snprintf(reason, reasonlen, "SHA256SUMS is empty");
+        rc = -1;
+    }
+    if (rc == 0 && (!have_image || !have_initrd)) {
+        snprintf(reason, reasonlen, "SHA256SUMS missing %s",
+                 have_image ? "initramfs.img" : "Image");
         rc = -1;
     }
     if (rc == 0) info("slot %s verified (%d files)", slot, checked);
@@ -279,8 +329,66 @@ static int load_config(void)
         kv_set(&g_state, "b_tries", "0");
         kv_set(&g_state, "a_good", "1");
         kv_set(&g_state, "b_good", "0");
+        kv_set(&g_state, "rescue_count", "0");
     }
+    /* 旧版 slotstate 没有这些字段：补齐默认值，确认逻辑才不会读到 NULL */
+    if (!kv_get(&g_state, "rescue_count", NULL)) kv_set(&g_state, "rescue_count", "0");
+    if (!kv_get(&g_state, "pending_slot", NULL))
+        kv_set(&g_state, "pending_slot", kv_get(&g_state, "active", "a"));
     return 0;
+}
+
+/* ESP 默认只读挂载（H7）：只在写 slotstate 时短暂 remount rw，
+ * 写完立即回到 ro。失败不阻塞启动，只把状态标记为未持久化。 */
+static int esp_remount(int readonly)
+{
+    unsigned long base = MS_NOSUID | MS_NODEV;
+    return mount_remount(ESP_MNT, base | (readonly ? MS_RDONLY : 0), NULL);
+}
+
+/* 把内存中的 slotstate 写回 ESP。返回 0 表示已落盘。
+ * 失败时本次启动的 tries 不会累加，下次启动也不会因此误回滚。 */
+static int state_save(void)
+{
+    if (!mountinfo_mounted(ESP_MNT)) return -1;
+    if (esp_remount(0) < 0) {
+        warn("cannot remount ESP rw; slot state not persisted (degraded=slotstate)");
+        return -1;
+    }
+    int rc = kv_save(&g_state, STATE_PATH);
+    sync();
+    if (esp_remount(1) < 0) warn("cannot remount ESP back to read-only");
+    if (rc != 0) err("failed to write slot state: %s", strerror(errno));
+    return rc;
+}
+
+/* 是否有可交互控制台：用 isatty 判断输入源，而不是空等 select。
+ * 移动设备通常没有任何输入源，空等只会让救援入口永远进不去。 */
+static int console_interactive(void)
+{
+    int fd = open("/dev/console", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return isatty(STDIN_FILENO);
+    int ok = isatty(fd);
+    close(fd);
+    return ok;
+}
+
+static int resolve_esp(char *out, size_t outlen);
+
+/* 按 PARTNAME / cmdline / PARTUUID 等待 ESP 出现，最长 30 s。
+ * 旧实现「任意块设备出现即返回」会把先枚举到的 U 盘当成目标盘（M2）。 */
+static int wait_esp(char *out, size_t outlen)
+{
+    int waited = 0;
+    for (int i = 0; i < 300; i++) {
+        if (resolve_esp(out, outlen) == 0) return 0;
+        if (!waited && i >= 20) {           /* 2 s 后提示一次，避免看起来卡死 */
+            info("waiting for ESP partition (properos-esp)...");
+            waited = 1;
+        }
+        sleep_ms(100);
+    }
+    return -1;
 }
 
 static int resolve_esp(char *out, size_t outlen)
@@ -318,29 +426,63 @@ static int resolve_system(char *out, size_t outlen)
     return -1;
 }
 
-static void emergency(const char *why)
+/* 恢复入口：停在 initramfs 的 shell，不再自动重启。
+ * 可用 properos.recovery=1（GRUB 恢复菜单）直接进入。 */
+static void recovery_shell(const char *why)
 {
-    err("entering emergency mode: %s", why);
-    printf("\n  ProperOS cannot continue booting: %s\n", why);
-    printf("  Rebooting in 10s, press Enter for a recovery shell.\n\n");
+    printf("\n  ------------------------------------------------------------\n");
+    printf("  ProperOS %s recovery shell\n", PROPEROS_VERSION);
+    if (why) printf("  reason: %s\n", why);
+    printf("  - repair storage, then exit this shell to reboot\n");
+    printf("  - ESP is not mounted; mount it manually if needed:\n");
+    printf("      mkdir -p /esp && mount -t vfat /dev/<esp> /esp\n");
+    printf("  ------------------------------------------------------------\n");
     fflush(stdout);
 
-    /* 简单等待：有输入则给 shell */
-    struct timeval tv = { 10, 0 };
-    fd_set fds;
-    FD_ZERO(&fds);
-    FD_SET(STDIN_FILENO, &fds);
-    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0) {
-        char *argv[] = { "/bin/sh", NULL };
-        execv("/bin/sh", argv);
+    char *argv[] = { "/bin/sh", NULL };
+    execv("/bin/sh", argv);
+
+    warn("no /bin/sh in initramfs, staying in recovery");
+    for (;;) pause();
+}
+
+/* rescue 状态机（C2）：连续失败 <= 2 次快速重启；第 3 次起停住，
+ * 进恢复入口，绝不进入「重启 -> 再失败」的死循环。 */
+static void emergency(const char *why)
+{
+    int count = kv_get_int(&g_state, "rescue_count", 0) + 1;
+    char nbuf[32];
+    snprintf(nbuf, sizeof(nbuf), "%d", count);
+    kv_set(&g_state, "rescue_count", nbuf);
+    snprintf(nbuf, sizeof(nbuf), "%ld", (long)time(NULL));
+    kv_set(&g_state, "last_rescue_epoch", nbuf);
+    state_save();   /* 尽力而为：ESP 没挂载时会在内部直接返回 */
+
+    err("entering emergency mode: %s (rescue attempt %d)", why, count);
+    printf("\n  ProperOS cannot continue booting: %s\n", why);
+    printf("  rescue attempt %d\n", count);
+    fflush(stdout);
+
+    if (count <= 2) {
+        printf("  Rebooting in 3s to retry...\n\n");
+        fflush(stdout);
+        sync();
+        sleep(3);
+        reboot(RB_AUTOBOOT);
+        for (;;) pause();
     }
-    sync();
-    reboot(RB_AUTOBOOT);
+
+    printf("  Recovery mode: automatic reboot disabled.\n");
+    fflush(stdout);
+    if (console_interactive()) recovery_shell(why);
+
+    warn("no interactive console; holding in recovery (power cycle after repair)");
     for (;;) pause();
 }
 
 static int cmd_verify(const char *slot)
 {
+    if (!slot_valid(slot)) { err("slot must be a or b"); return 1; }
     setup_pseudo_fs();
     read_cmdline();
     load_config();
@@ -356,22 +498,27 @@ static int cmd_verify(const char *slot)
 static int cmd_status(void)
 {
     setup_pseudo_fs();
-    load_config();
     char esp[PATH_MAX_LEN];
     if (resolve_esp(esp, sizeof(esp)) < 0) { err("ESP not found"); return 1; }
     if (mount_ensure(esp, ESP_MNT, "vfat", MS_RDONLY, NULL) < 0) return 1;
+    /* 必须先挂载 ESP 再读配置/状态，否则读到的是空默认值 */
+    load_config();
 
     printf("ProperOS ProLoader %s\n", PROPEROS_VERSION);
-    printf("  ESP          : %s\n", esp);
-    printf("  active slot  : %s\n", kv_get(&g_state, "active", "?"));
+    printf("  ESP            : %s\n", esp);
+    printf("  active slot    : %s\n", kv_get(&g_state, "active", "?"));
+    printf("  pending slot   : %s (epoch %s)\n",
+           kv_get(&g_state, "pending_slot", "-"), kv_get(&g_state, "pending_epoch", "-"));
+    printf("  rescue count   : %s\n", kv_get(&g_state, "rescue_count", "0"));
     for (const char *s = "ab"; *s; s++) {
-        char key[8], reason[256] = "";
+        char key[32], gkey[32], reason[256] = "";
         snprintf(key, sizeof(key), "%c_tries", *s);
+        snprintf(gkey, sizeof(gkey), "%c_good", *s);
         char slotname[2] = { *s, 0 };
         int usable = slot_usable(slotname, reason, sizeof(reason));
-        printf("  slot %s       : %s  tries=%d good=%s%s%s\n", slotname,
+        printf("  slot %s         : %s  tries=%d good=%s%s%s\n", slotname,
                usable ? "usable" : "unusable", kv_get_int(&g_state, key, 0),
-               kv_get(&g_state, *s == 'a' ? "a_good" : "b_good", "0"),
+               kv_get(&g_state, gkey, "0"),
                usable ? "" : "  reason: ", usable ? "" : reason);
     }
     return 0;
@@ -416,12 +563,19 @@ static int boot_main(void)
     read_cmdline();
     info("kernel cmdline: %s", g_cmdline);
 
-    if (wait_block_devices() < 0) emergency("no block device found");
+    /* properos.recovery=1：GRUB 恢复菜单直接进入 initramfs 恢复 shell，
+     * 不再走完整引导（旧菜单传 init=/bin/bash 是无效的，见 M9）。 */
+    char rec[8];
+    if (cmdline_get("properos.recovery", rec, sizeof(rec)) && parse_bool(rec, 1))
+        recovery_shell("requested by kernel cmdline");
 
     char esp[PATH_MAX_LEN];
-    if (resolve_esp(esp, sizeof(esp)) < 0) emergency("ESP partition (properos-esp) not found");
+    if (wait_esp(esp, sizeof(esp)) < 0)
+        emergency("ESP partition (properos-esp) not found within 30s");
     info("ESP: %s", esp);
-    if (mount_ensure(esp, ESP_MNT, "vfat", 0, "utf8") < 0) emergency("failed to mount ESP");
+    /* 校验阶段只读挂载（H7）；写 slotstate 时由 state_save() 临时切 rw */
+    if (mount_ensure(esp, ESP_MNT, "vfat", MS_RDONLY | MS_NOSUID | MS_NODEV, "utf8") < 0)
+        emergency("failed to mount ESP");
 
     load_config();
 
@@ -442,16 +596,27 @@ static int boot_main(void)
         setenv("PROPEROS_UNLOCKED", "1", 1);
     }
 
-    /* 槽选择：命令行 > 活动槽；失败则回滚 */
-    char requested[8] = "";
+    /* 槽选择：命令行 > 活动槽；失败则回滚。
+     * 槽名只接受 a/b（M1）：无效值忽略并告警，避免污染 slotstate 键名。 */
+    char requested[16] = "";
     cmdline_get("properos.slot", requested, sizeof(requested));
+    if (requested[0] && !slot_valid(requested)) {
+        warn("ignoring invalid properos.slot='%s' (only a|b allowed)", requested);
+        requested[0] = '\0';
+    }
+
+    const char *state_active = kv_get(&g_state, "active", "a");
+    if (!slot_valid(state_active)) {
+        warn("invalid active slot '%s' in slotstate, using a", state_active);
+        state_active = "a";
+    }
 
     char active[8];
-    snprintf(active, sizeof(active), "%s", requested[0] ? requested : kv_get(&g_state, "active", "a"));
+    snprintf(active, sizeof(active), "%s", requested[0] ? requested : state_active);
     char reason[256] = "";
     int max_tries = kv_get_int(&g_cfg, "max_tries", 3);
 
-    char tries_key[8];
+    char tries_key[32];
     snprintf(tries_key, sizeof(tries_key), "%s_tries", active);
     int tries = kv_get_int(&g_state, tries_key, 0);
 
@@ -465,14 +630,25 @@ static int boot_main(void)
     }
 
     if (!use) {
+        char old_active[8];
+        snprintf(old_active, sizeof(old_active), "%s", active);
         const char *alt = slot_other(active);
-        char alt_key[8], alt_reason[256] = "";
+        char alt_key[32], alt_reason[256] = "";
         snprintf(alt_key, sizeof(alt_key), "%s_tries", alt);
         int alt_tries = kv_get_int(&g_state, alt_key, 0);
         /* 备槽同样受 max_tries 约束：两个槽都起不来时必须停在救援模式，
          * 否则会在 a/b 之间无限互踢。 */
         if (alt_tries < max_tries && slot_usable(alt, alt_reason, sizeof(alt_reason))) {
             info("rolled back to slot %s", alt);
+            /* 校验失败说明该槽数据已坏：立即回滚，不消耗 tries（§3.5） */
+            kv_set(&g_state, "last_rollback_from", old_active);
+            kv_set(&g_state, "last_rollback_to", alt);
+            kv_set(&g_state, "last_rollback_why",
+                   tries >= max_tries ? "max_tries" : (reason[0] ? reason : "unusable"));
+            char rb_epoch[32];
+            snprintf(rb_epoch, sizeof(rb_epoch), "%ld", (long)time(NULL));
+            kv_set(&g_state, "last_rollback_epoch", rb_epoch);
+
             snprintf(active, sizeof(active), "%s", alt);
             kv_set(&g_state, "active", active);
             snprintf(tries_key, sizeof(tries_key), "%s", alt_key);
@@ -486,14 +662,20 @@ static int boot_main(void)
 
     boot_splash(active);
 
-    /* 记录本次尝试，供用户态 mark-good 清零 */
+    /* 记录本次尝试：tries 的语义是「尚未被用户态确认的启动次数」，
+     * 由 bootconfirm 清零；pending_slot 告诉用户态该确认哪个槽。 */
     char nbuf[32];
     snprintf(nbuf, sizeof(nbuf), "%d", kv_get_int(&g_state, tries_key, 0) + 1);
     kv_set(&g_state, tries_key, nbuf);
-    kv_set(&g_state, "last_slot", active);
+    kv_set(&g_state, "active", active);
+    kv_set(&g_state, "pending_slot", active);
     snprintf(nbuf, sizeof(nbuf), "%ld", (long)time(NULL));
+    kv_set(&g_state, "pending_epoch", nbuf);
+    kv_set(&g_state, "last_slot", active);
     kv_set(&g_state, "last_boot_epoch", nbuf);
-    kv_save(&g_state, STATE_PATH);
+    /* 已成功选槽并继续引导：连续救援计数归零 */
+    kv_set(&g_state, "rescue_count", "0");
+    state_save();
 
     char sysdev[PATH_MAX_LEN];
     if (resolve_system(sysdev, sizeof(sysdev)) < 0) emergency("system partition (properos-system) not found");
@@ -516,11 +698,23 @@ static int boot_main(void)
     setenv("PROPEROS_SYSDEV", sysdev, 1);
     setenv("PROPEROS_RO", "1", 1);
 
+    /* 数据分区来源优先级：cmdline > proloader.conf 的 data_partuuid >
+     * StBoot 自己按 PARTNAME / by-label 查找。 */
+    const char *dpu = kv_get(&g_cfg, "data_partuuid", "");
+    char ddev[PATH_MAX_LEN];
+    if (dpu && *dpu && dev_by_partuuid(dpu, ddev, sizeof(ddev)) == 0)
+        setenv("PROPEROS_DATA", ddev, 1);
+
     /* 允许用 properos.data= 显式指定数据分区（真机多盘 / 集成测试用）；
      * 未指定时 StBoot 仍按 PARTNAME 自己找。 */
     char datadev[256];
     if (cmdline_get("properos.data", datadev, sizeof(datadev)) && datadev[0])
         setenv("PROPEROS_DATA", datadev, 1);
+
+    /* exec 前卸载 ESP（H7）：用户态需要时由 bootctl 自己挂载，
+     * 避免整条引导期间 ESP 一直可写。 */
+    if (umount2(ESP_MNT, MNT_DETACH) < 0)
+        warn("cannot unmount ESP before handover: %s", strerror(errno));
 
     char *argv[] = { stboot, "--root", SYSROOT, "--slot", (char *)active, NULL };
     info("handing over to StBoot (slot %s)", active);
