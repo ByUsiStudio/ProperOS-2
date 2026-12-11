@@ -1,6 +1,8 @@
 # 构建产物
 dist/
 build/out/
+# 原生组件构建产物（make -C system/src）
+system/src/build/
 *.iso
 *.sha256
 *.img
