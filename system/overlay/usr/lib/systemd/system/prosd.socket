@@ -1,0 +1,18 @@
+[Unit]
+Description=ProperOS System Daemon 监听 socket
+Documentation=man:prosd(8)
+PartOf=prosd.service
+Before=prosd.service
+
+[Socket]
+# 由 systemd 持有监听 fd：ProSD 重启时不改变 socket inode，
+# 沙箱里 bind mount 的 /run/prosd 才不会指向已删除的旧 inode。
+ListenStream=/run/prosd/ctl.sock
+# 安全边界不是文件权限，而是逐消息 SCM_CREDENTIALS + 默认 deny 的权限表。
+# 0660+组会让 setgid(10000) 的应用全部连不上。
+SocketMode=0666
+DirectoryMode=0755
+Backlog=64
+
+[Install]
+WantedBy=sockets.target

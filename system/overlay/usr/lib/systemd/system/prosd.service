@@ -1,0 +1,27 @@
+[Unit]
+Description=ProperOS System Daemon（属性 / 配置 / 权限）
+Documentation=man:prosd(8)
+Requires=prosd.socket
+After=prosd.socket local-fs.target
+Before=properos-shell.service
+ConditionPathExists=/usr/sbin/prosd
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/prosd
+Restart=on-failure
+RestartSec=200ms
+StartLimitBurst=5
+StartLimitIntervalSec=10s
+KillMode=mixed
+TimeoutStopSec=5
+LimitNOFILE=4096
+
+# 以 root 运行以写 sysfs 背光；协议层没有 exec、没有路径 API
+NoNewPrivileges=yes
+ProtectHome=no
+ProtectSystem=no
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target
