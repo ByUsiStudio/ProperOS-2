@@ -2,6 +2,7 @@
 dist/
 build/out/
 src/tests/build/
+src/build/*/cargo/
 apps-native/*/bin/
 *.iso
 *.sha256

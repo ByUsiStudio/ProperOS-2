@@ -81,6 +81,21 @@ jobs:
           aarch64-linux-gnu-gcc -static /tmp/hello.c -o /tmp/hello
           /tmp/hello && echo "aarch64 binfmt OK"
 
+      - name: 安装 Rust 工具链（prokmg）
+        run: |
+          # prokmg 是 Rust 组件，由 system/src/Makefile 调 cargo 构建。
+          # 构建脚本以 root 身份跑（sudo -E），所以 Rust 装到 /usr/local，
+          # 并在构建步骤里显式传 CARGO_HOME / RUSTUP_HOME，避免落到 /root 下。
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sudo env CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+                sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          sudo env CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+            /usr/local/cargo/bin/rustup target add aarch64-unknown-linux-gnu
+          sudo ln -sf /usr/local/cargo/bin/cargo /usr/local/bin/cargo
+          sudo ln -sf /usr/local/cargo/bin/rustc /usr/local/bin/rustc
+          sudo env CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+            cargo --version
+
       - name: 检查 debootstrap 是否支持 trixie
         run: |
           # ubuntu-latest 自带的 debootstrap 可能不认识 trixie（Debian 13）。
@@ -103,7 +118,8 @@ jobs:
           sudo chmod +x system/build/arch/arm64/*.sh system/build/*.sh 2>/dev/null || true
           # 不用仓库里提交的旧二进制，强制从本次源码重新编译
           sudo rm -rf system/src/build
-          sudo -E bash system/build/arch/arm64/all.sh
+          sudo -E CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+              bash system/build/arch/arm64/all.sh
           # 构建产物属 root，后面打包/发布步骤用普通用户访问
           sudo chown -R "$(id -u):$(id -g)" system/dist
 
@@ -116,6 +132,11 @@ jobs:
           test -f system/dist/ProperOS-25.0.0-arm64.iso
           test -f system/dist/ProperOS-25.0.0-arm64.iso.sha256
           test -f system/dist/ProperOS-25.0.0-source.zip
+          # prokmg（Rust）：静态单文件，readelf 里不能出现 NEEDED，
+          # 否则拿到目标 rootfs 上会被 glibc 版本卡住。
+          test -f system/src/build/arm64/prokmg
+          file system/src/build/arm64/prokmg
+          readelf -d system/src/build/arm64/prokmg | grep -q NEEDED && exit 1 || true
 
       - name: 创建 Release 并上传产物
         env:

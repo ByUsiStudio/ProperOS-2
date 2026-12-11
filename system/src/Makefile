@@ -48,7 +48,7 @@ endif
 TARGETS := $(BIN)/proloader $(BIN)/stboot $(BIN)/properd $(BIN)/papp \
            $(BIN)/ppkg $(BIN)/properos-bootctl $(BIN)/properos-shell \
            $(BIN)/properos-setup $(BIN)/properos-app $(BIN)/sudo-gate \
-           $(BIN)/properos-proloader
+           $(BIN)/properos-proloader $(BIN)/prokmg
 
 all: $(TARGETS)
 
@@ -104,6 +104,24 @@ $(BIN)/properos-app: $(JSPKSRC) $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h $(COMMO
 $(BIN)/properos-proloader: unlock/proloader_cmd.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS_DYN) $(GFXINC) $(INCS) -o $@ unlock/proloader_cmd.c 	    $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
 
+# ---- prokmg（ProKmg 进程管理器，Rust）----
+# 目录 prokmg/ 是独立 crate，靠 cargo 构建（构建机需要 Rust 工具链）。
+# arm64 用 aarch64-unknown-linux-gnu + crt-static（见 prokmg/.cargo/config.toml），
+# 产物是静态单文件，不绑目标机 glibc 版本，也就不必再引入一套 musl 交叉工具链。
+CARGO ?= cargo
+PROKMG_SRC := prokmg
+ifeq ($(ARCH),arm64)
+PROKMG_TARGET := aarch64-unknown-linux-gnu
+else
+PROKMG_TARGET := x86_64-unknown-linux-gnu
+endif
+PROKMG_TARGET_DIR := $(abspath $(BIN))/cargo
+
+$(BIN)/prokmg: $(wildcard $(PROKMG_SRC)/src/*.rs) $(PROKMG_SRC)/Cargo.toml $(PROKMG_SRC)/Cargo.lock | $(BIN)
+	cd $(PROKMG_SRC) && CARGO_TARGET_DIR=$(PROKMG_TARGET_DIR) \
+	    $(CARGO) build --release --locked --target $(PROKMG_TARGET)
+	cp $(PROKMG_TARGET_DIR)/$(PROKMG_TARGET)/release/prokmg $@
+
 # 打包系统应用（.ppkg）。从 25.0.0 起应用以 ppkg 交付：payload 里是
 # /opt/properos/apps/<名字>/ 与对应的 .desktop，安装即「把 payload 铺到 /」。
 apps:
@@ -127,6 +145,7 @@ install: all apps
 	install -Dm755 $(BIN)/properos-app      $(DESTDIR)/usr/bin/properos-app
 	install -Dm755 $(BIN)/sudo-gate         $(DESTDIR)/usr/lib/properos/sudo-gate
 	install -Dm755 $(BIN)/properos-proloader $(DESTDIR)/usr/bin/proloader
+	install -Dm755 $(BIN)/prokmg             $(DESTDIR)/usr/bin/prokmg
 	install -Dm755 ../tools/mok-enroll.sh    $(DESTDIR)/usr/sbin/properos-mok-enroll
 	install -Dm755 ppkg/deb2ppkg.sh          $(DESTDIR)/usr/lib/properos/deb2ppkg
 	install -Dm755 ppkg/dpkg-shim.sh         $(DESTDIR)/usr/lib/properos/dpkg-shim
