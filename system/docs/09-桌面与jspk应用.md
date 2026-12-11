@@ -47,23 +47,47 @@ KWin 会读取 `~/.config/kwinrc` 的 `[Wayland] InputMethod`，拉起
 `/usr/share/applications/com.github.maliit.keyboard.desktop`（Maliit）。
 原生应用通过 Wayland `zwp_text_input_v3` 请求系统输入法，不再自绘 ASCII 软键盘。
 
-服务只在 `/dev/dri/card0` 存在时启动（`ConditionPathExists`）。
-没有 DRM 的设备（老式 framebuffer、部分开发板）会自动落到 `properos-shell`，
-两条路径互斥（`Conflicts=`），不会出现两个桌面抢屏幕。
+服务不在 `[Unit]` 里用 `ConditionPathExists` 判 DRM：那是启动瞬间求值，
+udev 还没建出 `/dev/dri/card0` 时整个单元会被静默跳过。改由 `properos-session`
+自己判断。没有 DRM 的设备（老式 framebuffer、部分开发板）会自动落到
+`properos-shell`，两条路径互斥（`Conflicts=`），不会出现两个桌面抢屏幕。
 
 ### 1.3 显示与输入
 
 | 场景 | 路径 |
 |---|---|
 | 有 GPU（真机） | KWin → GBM/EGL → 厂商驱动 |
-| 无 GPU（QEMU virtio-gpu、软件渲染） | KWin → `kms_swrast`（llvmpipe），不设 `LIBGL_ALWAYS_SOFTWARE` |
+| 虚拟 GPU（virtio-gpu / qxl / bochs / vmwgfx，无 virgl） | 直接 `properos-shell`（framebuffer） |
+| 无 GPU | `properos-shell`（framebuffer） |
 | 触摸 | KWin 的 libinput，边缘手势由 KWin 的 touch edges 配置 |
 | 鼠标/数位板 | KWin 按指针处理，`virtio-tablet` 在 QEMU 里可直接点 |
 
 `properos-session` 会读 `/sys/class/drm/card0/device/uevent` 识别 virtio-gpu / qxl /
-bochs 等虚拟 GPU。它们同样**先启动 KWin/Wayland**；只有 KWin 在超时内仍点不亮
-输出时才回落到 framebuffer 桌面。虚拟 GPU 的超时更短（默认 90s 启动 + 10s 点屏），
-避免 QEMU 里长时间黑屏。
+bochs 等虚拟 GPU，并**默认直接起 framebuffer 桌面**。原因是没有 virgl 的宿主上
+KWin 会关掉 atomic modesetting、退回 legacy `setcrtc`：`kwin_wayland` 与
+`plasmashell` 全都健康、connector 的 `dpms` 也是 `On`，但 primary plane 上没有
+真实内容，屏幕是黑的（只剩 cursor plane 在刷）——也就是 crosvm / QEMU 上
+「黑屏 + 鼠标」的唯一成因。这种「进程活着但画面是黑的」无法从 sysfs 判定，
+只能按设备白名单绕开。
+
+在虚拟设备上确实想让 KWin 试试（有 virgl，或就是要调试 Plasma）：
+
+```bash
+mkdir -p /etc/systemd/system/properos-session.service.d
+printf '[Service]\nEnvironment=PROPEROS_FORCE_PLASMA=1\n' \
+  > /etc/systemd/system/properos-session.service.d/force-plasma.conf
+systemctl daemon-reload && systemctl restart properos-session
+```
+
+真机路径上的看门狗判据是两层：connector `dpms = On` **且**原子状态
+（`/sys/kernel/debug/dri/N/state`）里 name 带 `primary` 的 plane 确实挂在已激活
+CRTC 上并有非零 fb。驱动不提供 plane 名字时按「无法判定」处理，退回只看 dpms，
+避免把真机误判成黑屏。回落时会把各个 connector 的 `status`/`dpms` 与 plane
+摘要写进 `journalctl -u properos-session`，报告问题贴日志即可。
+
+切回 framebuffer 桌面后，脚本还会留一个 60 秒的看门狗：`startplasma-wayland`
+在前几秒 fork 出来的新 KWin（KCrash 重启、延迟拉起）会再被收一次尸，
+避免它抢走 DRM master 把 framebuffer 桌面刷黑。
 
 ### 1.4 系统应用怎么进抽屉
 

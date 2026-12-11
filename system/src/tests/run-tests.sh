@@ -36,4 +36,11 @@ if [ "${FUZZ:-0}" = 1 ]; then
     "$OUT/fuzz-smoke"
 fi
 
+# 会话脚本回归（纯 shell，不需要编译器）：pkill 截断坑、扫描输出判定、
+# 安装器空密码 root 三件套。见 issue #3。
+if command -v sh >/dev/null 2>&1; then
+    echo "== session-script"
+    bash "$HERE/test-session-script.sh"
+fi
+
 echo "All tests passed."

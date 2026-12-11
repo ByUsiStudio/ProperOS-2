@@ -343,11 +343,58 @@ EOF
 
 setup_root() {
     if [ -z "$ROOT_PASS" ]; then
+        # 「root 不设密码」在 Debian 上的真实条件是三件事同时成立：
+        #   1. /etc/shadow 里 root 的口令字段是空的（不是 * 或 !）
+        #   2. PAM 的 pam_unix 带 nullok（否则空密码一律拒绝）
+        #   3. pam_securetty 允许当前 tty（它只管空密码能不能在这个终端上用，
+        #      串口 ttyAMA0 默认不在 /etc/securetty 里）
+        # 25.0.0v5 只做了 1 的一半（passwd -d 的退出码被 || true 吞掉）和 2，
+        # 结果串口上 `root` + 空密码仍然 "Login incorrect"。下面逐条落地并自检。
         chroot "$MNT" passwd -d root >/dev/null 2>&1 || true
-        # PAM 允许空密码（Debian 默认有 nullok，缺失时补上）
-        if [ -f "$MNT/etc/pam.d/common-auth" ] && ! grep -q "pam_unix.so.*nullok" "$MNT/etc/pam.d/common-auth"; then
-            sed -i 's/\(pam_unix\.so\)/\1 nullok/' "$MNT/etc/pam.d/common-auth" 2>/dev/null || true
+
+        # 1) 口令字段必须真的为空。passwd -d 失败（影子文件只读、账户被锁等）
+        #    时直接改 shadow，避免静默失效。
+        if [ -f "$MNT/etc/shadow" ]; then
+            if awk -F: '$1=="root"{exit ($2=="")?0:1}' "$MNT/etc/shadow"; then
+                log "root password already empty"
+            else
+                sed -i 's/^root:[^:]*:/root::/' "$MNT/etc/shadow"
+                chmod 0640 "$MNT/etc/shadow" 2>/dev/null || true
+                chown root:shadow "$MNT/etc/shadow" 2>/dev/null || chown root:root "$MNT/etc/shadow" 2>/dev/null || true
+                if awk -F: '$1=="root"{exit ($2=="")?0:1}' "$MNT/etc/shadow"; then
+                    log "root password cleared in /etc/shadow"
+                else
+                    c_warn "无法清空 root 口令字段：空密码登录不会生效"
+                fi
+            fi
+        else
+            c_warn "$MNT/etc/shadow 不存在：无法配置空密码 root"
         fi
+
+        # 2) PAM 允许空密码（Debian 默认带 nullok，缺失时补上）
+        if [ -f "$MNT/etc/pam.d/common-auth" ]; then
+            if ! grep -qsE '^[^#]*pam_unix\.so[^#]*nullok' "$MNT/etc/pam.d/common-auth"; then
+                sed -i -E '/^[[:space:]]*#/!s/(pam_unix\.so)/\1 nullok/' "$MNT/etc/pam.d/common-auth"
+            fi
+            if grep -qsE '^[^#]*pam_unix\.so[^#]*nullok' "$MNT/etc/pam.d/common-auth"; then
+                log "PAM common-auth allows empty passwords (nullok)"
+            else
+                c_warn "PAM common-auth 缺少 nullok：空密码 root 无法登录"
+            fi
+        else
+            c_warn "$MNT/etc/pam.d/common-auth 不存在：无法配置 PAM nullok"
+        fi
+
+        # 3) 空密码只在 /etc/securetty 列出的终端上被 pam_securetty 接受。
+        #    串口（ARM64 的 ttyAMA0）与虚拟控制台都要列进去。
+        SECURETTY="$MNT/etc/securetty"
+        if [ ! -f "$SECURETTY" ]; then
+            printf '%s\n' console > "$SECURETTY"
+        fi
+        for t in tty1 tty2 tty3 tty4 tty5 tty6 ttyS0 ttyS1 ttyAMA0 ttyAMA1; do
+            grep -qx "$t" "$SECURETTY" 2>/dev/null || printf '%s\n' "$t" >> "$SECURETTY"
+        done
+        log "securetty allows console/serial empty-password root login"
 
         mkdir -p "$MNT/etc/systemd/system/getty@tty1.service.d"
         cat > "$MNT/etc/systemd/system/getty@tty1.service.d/autologin.conf" <<'EOF'

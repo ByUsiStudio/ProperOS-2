@@ -4,6 +4,12 @@
 # 有 DRM 设备时由 properos-session.service 调起；KWin 起不来（无 GL、权限、
 # 驱动问题）就回落到 framebuffer 版 properos-shell，保证设备永远有可用界面。
 #
+# 虚拟 GPU（virtio-gpu / qxl / bochs 等，无 virgl）默认直接走 framebuffer：
+# 这类设备上 KWin 会退回 legacy setcrtc，进程健康但扫描输出是黑的。
+# 要在虚拟设备上硬试 Plasma：PROPEROS_FORCE_PLASMA=1。
+#
+# 停服务时由单元调用 `properos-session --cleanup`（prokmg 收尸 + pkill -f 兜底）。
+#
 # Plasma 6 使用 org.kde.plasma.mobileshell；旧 Plasma 5 镜像仍然兼容
 # org.kde.plasma.phoneshell。输入法由 KWin 按 kwinrc 的
 # [Wayland] InputMethod 自动拉起（Debian 13 为 Maliit）。
@@ -13,7 +19,8 @@
 # 邮箱：properos@byusistudio.fun
 # ByUsi Studio 官网：https://www.byusistudio.fun
 
-# 进程终止与存活探测统一走 prokmg（/usr/bin/prokmg），不用 pkill / pgrep / kill。
+# 进程终止与存活探测优先走 prokmg（/usr/bin/prokmg）；镜像里没有它时
+# 退到 pkill -f / pgrep（同样不能对超过 15 字节的名字用 pkill -x）。
 PROKMG="${PROKMG:-prokmg}"
 
 # KWin / plasmashell 会逃出本单元的 cgroup（PAMName=login 让 pam_systemd 把它们
@@ -28,6 +35,18 @@ PROKMG="${PROKMG:-prokmg}"
 #   kwin_wayland / plasmashell / plasma_session 是 ELF：comm 短名不会被截断，
 #     exe/comm 精确匹配都可靠。
 cleanup_session() {
+    if ! command -v "$PROKMG" >/dev/null 2>&1; then
+        # 兜底：镜像里缺 /usr/bin/prokmg 时退回 pkill。
+        # startplasma* 是 #!/bin/sh 脚本，comm 被内核截断到 15 字节，
+        # `pkill -x` 永远匹配不到，必须用 -f 按整条命令行匹配。
+        pkill -f '/usr/bin/startplasmamobile' 2>/dev/null || true
+        pkill -f '/usr/bin/startplasma-wayland' 2>/dev/null || true
+        pkill -x kwin_wayland 2>/dev/null || true
+        pkill -x plasmashell 2>/dev/null || true
+        pkill -x plasma_session 2>/dev/null || true
+        return 0
+    fi
+
     for p in /usr/bin/startplasmamobile /usr/bin/startplasma-wayland; do
         "$PROKMG" kill --unanchored --match-field cmdline --match "$p" --tree --timeout 5
         rc=$?
@@ -60,6 +79,16 @@ cleanup_session() {
 
 # KWin 必须真正退出，DRM master 才会释放给 framebuffer 桌面。
 wait_kwin_gone() {
+    if ! command -v "$PROKMG" >/dev/null 2>&1; then
+        n=0
+        while pgrep -x kwin_wayland >/dev/null 2>&1 && [ "$n" -lt 10 ]; do
+            sleep 1
+            n=$((n + 1))
+        done
+        pgrep -x kwin_wayland >/dev/null 2>&1 && pkill -9 -x kwin_wayland 2>/dev/null || true
+        return 0
+    fi
+
     "$PROKMG" wait --match-field exe --match '^/usr/bin/kwin_wayland$' --timeout 10
     rc=$?
     case "$rc" in
@@ -71,15 +100,27 @@ wait_kwin_gone() {
 
 # 存活探测：直接查 /proc，替代 pgrep / kill -0。
 launcher_alive() {
+    if ! command -v "$PROKMG" >/dev/null 2>&1; then
+        pgrep -f '/usr/bin/startplasma' >/dev/null 2>&1
+        return
+    fi
     "$PROKMG" alive --unanchored --match-field cmdline \
         --match '/usr/bin/startplasmamobile|/usr/bin/startplasma-wayland' >/dev/null 2>&1
 }
 
 kwin_alive() {
+    if ! command -v "$PROKMG" >/dev/null 2>&1; then
+        pgrep -x kwin_wayland >/dev/null 2>&1
+        return
+    fi
     "$PROKMG" alive --match-field exe --match '^/usr/bin/kwin_wayland$' >/dev/null 2>&1
 }
 
 plasmashell_alive() {
+    if ! command -v "$PROKMG" >/dev/null 2>&1; then
+        pgrep -x plasmashell >/dev/null 2>&1
+        return
+    fi
     "$PROKMG" alive --match-field comm --match '^plasmashell$' >/dev/null 2>&1
 }
 
@@ -87,10 +128,131 @@ start_shell() {
     echo "properos-session: $1，使用 framebuffer 桌面" >&2
     cleanup_session
     wait_kwin_gone
+
+    # 收尸一次不够：startplasma-wayland 在前几秒还可能 fork 出新的 KWin
+    # （KCrash 重启循环、systemd 模式的延迟拉起），而 exec 之后本进程已经
+    # 没法再兜底，迟到的 KWin 会抢走 DRM master 把 framebuffer 桌面刷黑。
+    # 留一个有限时长的看门狗：接管后 60 秒内只要又看到会话进程就再收一次。
+    shell_janitor &
+
     sleep 1
     # fbcon 只在前台 VT 上重绘；切到空闲 VT，避免被控制台输出一帧帧盖掉
     chvt 7 2>/dev/null || true
     exec /usr/bin/properos-shell
+}
+
+shell_janitor() {
+    n=0
+    while [ "$n" -lt 12 ]; do
+        sleep 5
+        n=$((n + 1))
+        launcher_alive || kwin_alive || plasmashell_alive || continue
+        echo "properos-session: 看门狗发现迟到的会话进程，再清一次" >&2
+        cleanup_session
+        wait_kwin_gone
+    done
+}
+
+# ---- 扫描输出判定 ----
+# 只看 connector 的 dpms 不够：KWin 在 virtio-gpu / qxl 上退回 legacy
+# setcrtc 时只设模式、不点亮 primary plane，dpms 依然是 On，于是
+# 「进程活着、输出连着、屏幕全黑」永远不会触发回落。
+# 所以判据分两层：dpms 是必要条件，原子状态里确实有 plane 挂着 CRTC 并有
+# 非零 fb 才算证据。看不到原子状态（没有 debugfs）时退回只看 dpms。
+drm_debugfs_ready() {
+    [ -d /sys/kernel/debug/dri ] && return 0
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    [ -d /sys/kernel/debug/dri ]
+}
+
+# 原子状态转储目录：/sys/kernel/debug/dri/<N>/state。测试时可用
+# PROPEROS_DRM_STATE_DIR 指向样例目录，避免依赖真实 debugfs。
+DRM_STATE_DIR="${PROPEROS_DRM_STATE_DIR:-/sys/kernel/debug/dri}"
+
+# 返回值：0 = primary plane 确实在扫描输出，1 = 明确没有，2 = 无法判定
+# 只在能看到「名字里带 primary 的 plane」时才下结论；驱动不给 plane 名字
+# 时一律算「判定不了」，宁可沿用旧判据也不能把真机上的 Plasma 误判成黑屏。
+scanout_has_plane() {
+    if [ "$DRM_STATE_DIR" = "/sys/kernel/debug/dri" ]; then
+        drm_debugfs_ready
+        [ "$?" = "0" ] || return 2
+    else
+        [ -d "$DRM_STATE_DIR" ] || return 2
+    fi
+    seen=1
+    for st in "$DRM_STATE_DIR"/*/state "$DRM_STATE_DIR"/state; do
+        [ -r "$st" ] || continue
+        seen=0
+        awk '
+            function flush_crtc() {
+                if (incrtc && cname != "") act[cname] = (active == 1)
+                incrtc = 0; cname = ""; active = 0
+            }
+            function flush_plane() {
+                if (!inp) return
+                if (name ~ /primary/) {
+                    prim_named = 1
+                    lit = ((crtc in act) ? act[crtc] : 1)
+                    if (fb > 0 && crtc != "" && crtc != "(null)" && lit) prim_lit = 1
+                }
+                inp = 0; name = ""; fb = 0; crtc = ""
+            }
+            /^crtc\[/      { flush_plane(); flush_crtc()
+                             incrtc = 1
+                             cname = $0; sub(/^crtc\[[0-9]+\]:[ \t]*/, "", cname); next }
+            /^connector\[/ { flush_plane(); flush_crtc(); next }
+            /^plane\[/     { flush_plane(); flush_crtc()
+                             inp = 1
+                             name = $0; sub(/^plane\[[0-9]+\]:[ \t]*/, "", name); next }
+            incrtc && /^[ \t]+active=/ { v = $0; sub(/^[ \t]+active=/, "", v); active = v + 0; next }
+            inp && /^[ \t]+crtc=/      { v = $0; sub(/^[ \t]+crtc=/, "", v); crtc = v; next }
+            inp && /^[ \t]+fb=/        { v = $0; sub(/^[ \t]+fb=/, "", v); fb = v + 0; next }
+            END { flush_plane(); flush_crtc()
+                  if (!prim_named) exit 2
+                  exit(prim_lit ? 0 : 1) }
+        ' "$st"
+        # 判定码走退出码，不走 stdout：awk 往 stdout 什么都不写
+        rc=$?
+        case "$rc" in
+            0) return 0 ;;
+            2) return 2 ;;
+            *) ;;
+        esac
+    done
+    [ "$seen" = "1" ] && return 2
+    return 1
+}
+
+drm_is_on() {
+    for d in /sys/class/drm/card*-*; do
+        [ -e "$d/status" ] || continue
+        [ "$(cat "$d/status" 2>/dev/null)" = "connected" ] || continue
+        # dpms 关着一定没画面；dpms 开着不保证有画面
+        if [ -e "$d/dpms" ] && [ "$(cat "$d/dpms" 2>/dev/null)" != "On" ]; then
+            continue
+        fi
+        scanout_has_plane
+        case "$?" in
+            0) return 0 ;;
+            2) return 0 ;;   # 判定不了时退回旧判据，宁可等久一点也不误回落
+            *) ;;            # 明确没 plane 在扫描：这个输出不算数
+        esac
+    done
+    return 1
+}
+
+# 回落到 framebuffer 前把证据打进 journal，下一份报告不用再手工捞 sysfs
+drm_report() {
+    for d in /sys/class/drm/card*-*; do
+        [ -e "$d/status" ] || continue
+        echo "properos-session:   $(basename "$d") status=$(cat "$d/status" 2>/dev/null) dpms=$(cat "$d/dpms" 2>/dev/null || echo n/a)" >&2
+    done
+    for st in "$DRM_STATE_DIR"/*/state "$DRM_STATE_DIR"/state; do
+        [ -r "$st" ] || continue
+        echo "properos-session:   $st plane 摘要：" >&2
+        awk '/^plane\[/{p=1} p && (/^[ \t]+crtc=/ || /^[ \t]+fb=/) {print "properos-session:     " $0}
+             /^(crtc|connector)\[/{p=0}' "$st" >&2
+    done
 }
 
 # 只取函数做调试/测试时用：PROPEROS_SESSION_SOURCE_ONLY=1 . /usr/bin/properos-session
@@ -98,15 +260,25 @@ if [ "${PROPEROS_SESSION_SOURCE_ONLY:-0}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# systemd 停服务时调用：ExecStop 里的 pkill -x startplasmamobile 同样受
+# 15 字节 comm 截断影响，永远杀不掉；统一走这里的清理逻辑（prokmg + 兜底）。
+case "${1:-}" in
+    --cleanup)
+        cleanup_session
+        wait_kwin_gone
+        exit 0
+        ;;
+esac
+
 # 没有 DRM 设备就没有 Wayland 可谈，直接交给 framebuffer 桌面
 if [ ! -e /dev/dri/card0 ]; then
     start_shell "没有 /dev/dri/card0"
 fi
 
-# ---- 虚拟 GPU 也先走 KWin / Wayland ----
-# 25.0.0 起原生应用统一按 Wayland 客户端实现（text-input-v3 + wl_keyboard），
-# 只有真正没有合成器的环境才使用 framebuffer 内置键盘。virtio-gpu / qxl 这类
-# 虚拟 GPU 以前被直接跳过；现在先尝试 KWin，仍然点不亮再由看门狗回落。
+# ---- 识别虚拟 GPU ----
+# 原生应用走不走 Wayland 由应用自己决定（gfx_open 先试 wl_open，失败才退
+# /dev/fb0），跟会话脚本选哪条桌面路径无关；这里只负责把设备类型认出来，
+# 交给下面的白名单短路使用。
 drm_ids() {
     if [ -r /sys/class/drm/card0/device/uevent ]; then
         cat /sys/class/drm/card0/device/uevent 2>/dev/null
@@ -121,9 +293,23 @@ case "$DRM_IDS" in
     # virtio-gpu（PCI 1af4:1050）/ qxl / bochs / vmwgfx / vboxvideo / vkms
     *virtio_gpu*|*PCI_ID=1AF4:1050*|*qxl*|*bochs*|*vmwgfx*|*vboxvideo*|*vkms*)
         VIRTUAL_GPU=1
-        echo "properos-session: 检测到虚拟 GPU，先尝试 KWin/Wayland" >&2
+        echo "properos-session: 检测到虚拟 GPU（无 virgl 时走 framebuffer）" >&2
         ;;
 esac
+
+# ---- 虚拟 GPU（无 virgl）直接走 framebuffer ----
+# virtio-gpu / qxl / bochs / vmwgfx 在没有 virgl 的宿主上，KWin 会关掉
+# atomic modesetting 退回 legacy setcrtc：kwin_wayland 与 plasmashell 全都
+# 健康、connector 的 dpms 还是 On，但 primary plane 上没有任何真实内容，
+# 屏幕是黑的（只剩 cursor plane 在刷），这就是 crosvm / QEMU 上
+# 「黑屏 + 鼠标」的成因。这种「进程活着但画面是黑的」没法从 sysfs 判定，
+# 只能按设备白名单绕开：虚拟 GPU 默认直接起 framebuffer 桌面。
+# 有 virgl 或想在虚拟设备上硬试 KWin：PROPEROS_FORCE_PLASMA=1。
+# （25.0.0 曾经删掉这段短路，结果 v5 在两个 VMM 上都复现黑屏。）
+if [ "$VIRTUAL_GPU" = "1" ] && [ "${PROPEROS_FORCE_PLASMA:-0}" != "1" ] \
+        && [ -x /usr/bin/properos-shell ]; then
+    start_shell "虚拟 GPU（无 virgl），KWin 无法点亮扫描输出"
+fi
 
 UID_N=$(id -u)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_N}"
@@ -201,22 +387,12 @@ else
     start_shell "系统里没有 startplasmamobile / startplasma-wayland"
 fi
 
-# ---- 运行时看门狗（真机与虚拟 GPU 共用）----
-# 虚拟 GPU 先尝试 KWin，但给它更短的等待时间：点不亮就尽快回落 framebuffer。
-# KWin 起不来、或者起来了却始终没把输出点亮（例如某个新驱动的 DPMS 行为不对）
-# 都会触发回落。任一已连接的输出处于 DPMS On 就算画面是亮的。
-drm_is_on() {
-    for d in /sys/class/drm/card*-*; do
-        [ -e "$d/status" ] || continue
-        [ "$(cat "$d/status" 2>/dev/null)" = "connected" ] || continue
-        [ -e "$d/dpms" ] || return 0
-        [ "$(cat "$d/dpms" 2>/dev/null)" = "On" ] && return 0
-    done
-    return 1
-}
-
-# 真机上 KWin 初始化通常 1-10 秒。虚拟 GPU 若点不亮，尽快回落。
-if [ "$VIRTUAL_GPU" = "1" ]; then
+# ---- 运行时看门狗 ----
+# 真机上 KWin 初始化通常 1-10 秒，给足 240 秒。虚拟 GPU 默认已经短路到
+# framebuffer（只有 PROPEROS_FORCE_PLASMA=1 才走到这里），按真机给足时间：
+# TCG 模拟下 KWin 起得很慢，点不亮仍由下面的看门狗回落。
+# 90/10 这一支只在虚拟 GPU 且 /usr/bin/properos-shell 缺失时才会用到。
+if [ "$VIRTUAL_GPU" = "1" ] && [ "${PROPEROS_FORCE_PLASMA:-0}" != "1" ]; then
     DEFAULT_READY=90
     DEFAULT_POST=10
 else
@@ -241,9 +417,12 @@ done
 [ "$KOK" = "1" ] || start_shell "Plasma 未能在 ${READY_TIMEOUT} 秒内启动 KWin"
 
 # KWin 起来后再等一段时间：原子模式设置会在接管的同时把输出点亮，
-# 走不通的路上它会一直灭着。虚拟 GPU 只等 10 秒。
+# 走不通的路上它会一直灭着。
 sleep "$POST_WAIT"
-drm_is_on || start_shell "KWin 没能点亮显示输出"
+if ! drm_is_on; then
+    drm_report
+    start_shell "KWin 没能点亮显示输出"
+fi
 
 # 再兜一层：KWin 活着但 plasmashell 迟迟不出现（QML 加载失败等），
 # 会话里只剩一个黑底，同样不可接受。

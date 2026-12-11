@@ -5,6 +5,43 @@ ProperOS 的版本变更记录。
 - 系统标识：`ProperOS`
 - 系统版本：`25.0.0`
 
+## [未发布]
+
+对应 issue #3（25.0.0v5 虚拟 GPU：Plasma 点不亮扫描输出、会话回落不彻底）。
+
+### 修复
+
+- 虚拟 GPU（virtio-gpu / qxl / bochs / vmwgfx / vboxvideo / vkms）恢复
+  「直接走 framebuffer」的短路：无 virgl 的宿主上 KWin 会退回 legacy
+  `setcrtc`，进程全都健康、`dpms` 也是 `On`，但 primary plane 没内容，
+  表现就是 crosvm / QEMU 上的「黑屏 + 鼠标」。需要硬试 Plasma 时设
+  `PROPEROS_FORCE_PLASMA=1`；原生应用仍按 `gfx_open` 先试 Wayland，
+  短路不影响它们的客户端路径。
+- 会话回落改为「进程真退出 + 迟到进程再收一次尸」：`start_shell` 清理后
+  等 KWin 真正退出再 `exec properos-shell`，并留 60 秒看门狗，处理
+  `startplasma-wayland` 在前几秒 fork 出来的新 KWin 抢 DRM master 的问题。
+- `drm_is_on()` 不再只看 connector `dpms`：额外要求原子状态里有 name 带
+  `primary` 的 plane 挂在已激活 CRTC 上并有非零 fb；驱动不给 plane 名字时
+  按「无法判定」退回旧判据，避免真机误回落。回落时把各输出 `status`/`dpms`
+  与 plane 摘要写进 journal。
+- `properos-session.service` 的 `ExecStop` 不再用 `pkill -x startplasmamobile`
+  / `pkill -x startplasma-wayland`：`comm` 被内核截断到 15 字节，这两个名字
+  永远零匹配。统一改为 `properos-session --cleanup`（prokmg 匹配 + pkill -f 兜底）。
+- `cleanup_session` / 存活探测 / `wait_kwin_gone` 增加 prokmg 缺失时的
+  `pkill -f` + `pgrep` 兜底，镜像漏装 `/usr/bin/prokmg` 也不会退化成「杀了等于没杀」。
+- 安装器空密码 root 真正落地并自检：`passwd -d` 失败时直接清空 `/etc/shadow`
+  口令字段、确保 PAM `pam_unix` 带 `nullok`、把 `ttyAMA0`/`ttyS*`/`console`
+  写进 `/etc/securetty`（`pam_securetty` 正是限制空密码在哪些终端可用）。
+  原来 `passwd -d` 的失败被 `|| true` 吞掉，串口上 `root` + 空密码一直是
+  `Login incorrect`。
+
+### 测试
+
+- 新增 `system/src/tests/test-session-script.sh`：`pkill -x startplasma*`
+  残留守卫、扫描输出判定（primary 点亮 / 只有 cursor / CRTC 未激活 /
+  plane 无名字 / 无 state）、`--cleanup` 缺 prokmg 兜底、安装器空密码三件套；
+  已挂进 `make test`。
+
 ## [25.0.0v3] - 2026-12-06
 
 ### 新增
