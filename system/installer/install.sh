@@ -602,19 +602,15 @@ setup_services() {
         ln -sf /usr/lib/systemd/system/properos-bootconfirm.timer \
                "$MNT/etc/systemd/system/timers.target.wants/"
 
-    # 桌面：安装完成就必须进 Plasma Mobile。properos-session 负责起
-    # startplasmamobile（KWin + mobileshell）；只有在没有 /dev/dri/card0
-    # 的机器上它才自己回落到 framebuffer 桌面。
-    # 不能启用 properos-shell.service —— 那是无 DRM 时的兜底，直接启用会
-    # 抢在会话前面把画面画成 framebuffer 版，看起来就不是 Plasma Mobile 了。
+    # 桌面：安装完成就进 Plasma Mobile。properos-session 负责起
+    # startplasmamobile（KWin + mobileshell）；25.x 起不再提供 framebuffer 兜底。
     local gwants="$MNT/etc/systemd/system/graphical.target.wants"
     mkdir -p "$gwants"
     if [ -f "$MNT/usr/lib/systemd/system/properos-session.service" ]; then
         ln -sf /usr/lib/systemd/system/properos-session.service "$gwants/"
         c_ok "Default desktop: Plasma Mobile (properos-session)"
     else
-        c_warn "properos-session.service missing — desktop will be framebuffer shell"
-        [ -f "$MNT/usr/lib/systemd/system/properos-shell.service" ] && ln -sf "/usr/lib/systemd/system/properos-shell.service" "$wants/"
+        c_warn "properos-session.service missing — desktop will not start"
     fi
     # 开机默认目标是图形界面，否则 graphical.target.wants 永远不会被拉起来
     ln -sf /usr/lib/systemd/system/graphical.target "$MNT/etc/systemd/system/default.target"

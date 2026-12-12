@@ -142,24 +142,6 @@ else
     warn "缺少 dpkg-shim/deb2ppkg：直接 dpkg -i 不会转成 .ppkg"
 fi
 
-# 系统应用原生化：编译 apps-native/* 并覆盖 /opt/properos/apps 下的 JSON UI 版本。
-# 失败时保留 JSON 版本，不让整条构建链中断。
-if [ "${NATIVE_APPS:-1}" = 1 ]; then
-    log "构建并安装原生 .ppkg 系统应用"
-    if ARCH=arm64 bash "$REPO/build/arch/arm64/25-native-apps.sh"; then
-        rm -rf "$WORK/native-unpack"
-        mkdir -p "$WORK/native-unpack"
-        for pkg in "$WORK"/apps-native/*.ppkg; do
-            [ -f "$pkg" ] || continue
-            tar -xzf "$pkg" -C "$WORK/native-unpack" payload
-            cp -a "$WORK/native-unpack/payload/." "$ROOT"/
-            rm -rf "$WORK/native-unpack/payload"
-        done
-    else
-        warn "原生应用构建失败，保留 JSON UI 版本"
-    fi
-fi
-
 log "安装应用商店公钥"
 mkdir -p "$ROOT/etc/properos/keys"
 if [ -n "${STORE_PUB:-}" ] && [ -f "$STORE_PUB" ]; then
@@ -270,9 +252,8 @@ W="$ROOT/etc/systemd/system/multi-user.target.wants"
 G="$ROOT/etc/systemd/system/graphical.target.wants"
 mkdir -p "$W" "$G" "$ROOT/etc/systemd/system/sockets.target.wants" \
          "$ROOT/etc/systemd/system/getty.target.wants" "$ROOT/etc/systemd/system/timers.target.wants"
-# 系统级服务。桌面不进 multi-user.wants：properos-session 由 graphical.target 拉起，
-# properos-shell 只在没有 DRM 时由会话脚本自己 exec（或手动 systemctl start）。
-# 两者同时 enable 会互相 Conflicts，抢跑的往往是 framebuffer 版，画面就不是 Plasma 了。
+# 系统级服务进 multi-user.wants；桌面会话（properos-session）由 graphical.target 拉起，
+# 不放在这里，避免与 getty 抢 tty1。
 for unit in properd.service properos-firstboot.service properos-console.service systemd-networkd.service prosd.service; do
     [ -f "$ROOT/usr/lib/systemd/system/$unit" ] && ln -sf "/usr/lib/systemd/system/$unit" "$W/"
 done
@@ -282,8 +263,8 @@ ln -sf /usr/lib/systemd/system/prosd.socket "$ROOT/etc/systemd/system/sockets.ta
 ln -sf /usr/lib/systemd/system/properos-bootconfirm.timer \
        "$ROOT/etc/systemd/system/timers.target.wants/" 2>/dev/null || true
 ln -sf /usr/lib/systemd/system/properos-session.service "$G/" 2>/dev/null || true
-# 复用旧 rootfs 时清掉历史残留，否则 shell 会抢在会话前启动
-rm -f "$W/properos-session.service" "$W/properos-shell.service"
+# 复用旧 rootfs 时清掉历史残留，避免会话链接放错 target
+rm -f "$W/properos-session.service"
 # 默认目标是图形界面，graphical.target.wants 才会被求值
 ln -sf /usr/lib/systemd/system/graphical.target "$ROOT/etc/systemd/system/default.target"
 ln -sf /usr/lib/systemd/system/systemd-networkd.socket "$ROOT/etc/systemd/system/sockets.target.wants/" 2>/dev/null || true
