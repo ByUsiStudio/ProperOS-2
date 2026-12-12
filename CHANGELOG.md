@@ -9,21 +9,39 @@ ProperOS 的版本变更记录。
 
 对应 issue #3（25.0.0v5 虚拟 GPU：Plasma 点不亮扫描输出、会话回落不彻底）。
 
+### 变更
+
+- 移除 `system/src/shell` 与 `system/src/gfx` 两个自绘图形栈组件，彻底拥抱
+  KWin + Wayland：桌面只有 Plasma Mobile（mobileshell）一条路径，绘制交给
+  KWin 的 DRM/EGL 后端，输入交给合成器与 Maliit 系统输入法，不再维护
+  framebuffer 直绘、evdev 抽象与即时模式控件这套平行的桌面栈。
+- `properos-session` 的 `start_shell` 更名为 `session_fail`：KWin 起不来时只记
+  日志并退出，交由 systemd 重试，不再切换到任何 fallback 桌面。
+- 源码打包脚本不再收录 `apps/`（原生应用已在 25.0.0 开发线中移除）。
+
 ### 修复
 
-- 虚拟 GPU（virtio-gpu / qxl / bochs / vmwgfx / vboxvideo / vkms）恢复
-  「直接走 framebuffer」的短路：无 virgl 的宿主上 KWin 会退回 legacy
-  `setcrtc`，进程全都健康、`dpms` 也是 `On`，但 primary plane 没内容，
-  表现就是 crosvm / QEMU 上的「黑屏 + 鼠标」。需要硬试 Plasma 时设
-  `PROPEROS_FORCE_PLASMA=1`；原生应用仍按 `gfx_open` 先试 Wayland，
-  短路不影响它们的客户端路径。
-- 会话回落改为「进程真退出 + 迟到进程再收一次尸」：`start_shell` 清理后
-  等 KWin 真正退出再 `exec properos-shell`，并留 60 秒看门狗，处理
+- 虚拟 GPU（virtio-gpu / qxl / bochs / vmwgfx / vboxvideo / vkms）不再短路到
+  framebuffer：无 virgl 时 KWin 会退回 legacy `setcrtc`，进程全都健康、
+  `dpms` 也是 `On`，但 primary plane 没内容，表现就是 crosvm / QEMU 上的
+  「黑屏 + 鼠标」。现在由看门狗按 plane 几何判定，点不亮就退出重试，
+  并打印「宿主未开 virgl」的具体建议。
+- 会话失败改为「进程真退出 + 迟到进程再收一次尸」：`session_fail` 清理后
+  等 KWin 真正退出再退出本单元，并留 60 秒看门狗，处理
   `startplasma-wayland` 在前几秒 fork 出来的新 KWin 抢 DRM master 的问题。
-- `drm_is_on()` 不再只看 connector `dpms`：额外要求原子状态里有 name 带
-  `primary` 的 plane 挂在已激活 CRTC 上并有非零 fb；驱动不给 plane 名字时
-  按「无法判定」退回旧判据，避免真机误回落。回落时把各输出 `status`/`dpms`
+- `drm_is_on()` 不再只看 connector `dpms`，也不再按 plane 名字找 `primary`：
+  virtio-gpu 这类驱动用 `drm_universal_plane_init(..., NULL)` 建平面，内核把
+  它命名成 `plane-31`，按名字判永远「无法判定」，于是被当成亮着，黑屏永不
+  触发。改为按几何判：`fb > 0` + 挂在已激活 CRTC 上 + `crtc-pos` 面积 ≥ 320×240
+  才算扫描输出（cursor 只有 64×64，正好排除）。旧内核无 `crtc-pos` 时退回
+  按名字判，两者都拿不到才放行，避免误判真机。失败时把各输出 `status`/`dpms`
   与 plane 摘要写进 journal。
+- 就绪超时不再给虚拟 GPU 开短超时（原为 90 秒）：issue #3 在 QEMU/TCG 上实测
+  KWin 需 3 分钟，90 秒会在 KWin 初始化途中判定失败并清理，迟到的
+  `startplasma-wayland` 又拉起新 KWin 抢 DRM master，恰好复现「进程并存 +
+  黑屏」。现统一 240 秒，plasmashell 等待时间也提到 240 秒并可用
+  `PROPEROS_PLASMA_SHELL_TIMEOUT` 覆盖。虚拟 GPU 上失败时额外打印
+  「宿主未开 virgl」与 `virtio-gpu-gl-pci` / crosvm `--gpu` 的具体建议。
 - `properos-session.service` 的 `ExecStop` 不再用 `pkill -x startplasmamobile`
   / `pkill -x startplasma-wayland`：`comm` 被内核截断到 15 字节，这两个名字
   永远零匹配。统一改为 `properos-session --cleanup`（prokmg 匹配 + pkill -f 兜底）。

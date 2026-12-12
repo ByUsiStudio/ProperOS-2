@@ -1,5 +1,10 @@
 # ProLoader 解锁、sudo 门禁、云端账户与原生 .ppkg
 
+> **状态说明**：本篇是 25.0.0 开发期的设计记录。其中的图形解锁窗口、原生 .ppkg
+> 应用与自绘 UI（`src/gfx/`、`src/ui/`）已在后续清理中移除，现行的 `proloader`
+> 只保留 `verify` / `status` 两条命令行；桌面侧统一走 KWin + Wayland
+> （见 `docs/08-图形界面与桌面实现.md`）。下文保留原设计以便追溯。
+
 本轮交付把「安全开关 + 账户/商店后端 + 系统应用原生化」串成一条完整链路。
 
 ## 1. ProLoader 解锁
@@ -91,7 +96,8 @@ sudo: ProLoader is locked.  (locked_rc=1)
   `PROPEROS_DEV_ALLOW_UNSIGNED=1`。
 - 构建时用 `tools/store-keygen.sh` 生成 RSA-3072 密钥对，安装公钥：
   `STORE_PUB=<store.pub>` 或放到 `$WORK/keys/store.pub`。
-  `ppkg-app.py --key <store.key>` 可直接给应用包签名。
+  `ppkg-app.py --key <store.key>` 可直接给应用包签名（该工具已移除，
+  现在用 `ppkg build` 加 `--key`）。
 
 实测：签名包安装/校验通过，未签名包被拒绝。
 
@@ -141,7 +147,7 @@ python3 test_cdifit.py    # 10 项 Cdifit 适配层测试（本地 mock）
 
 - `properos-app` 支持 `manifest.json` 的 `runtime: "native"`：直接 exec
   包内 ELF（`binary`/`entry`），不再解析 JSON UI；ZIP 包暂不支持原生。
-- `ppkg-app.py` 会把 `binary` 对应文件以 0755 打进 payload。
+- `ppkg-app.py` 会把 `binary` 对应文件以 0755 打进 payload（该工具已移除）。
 - 新增原生应用框架 `apps-native/common/napp.{h,c}`：统一 Wayland/fbdev 入口、
   `--render WxH out.bmp` 离屏验证、输入轮询与淡绿/淡蓝控件。
 - 已迁移全部 11 个系统应用：welcome、calc、clock、files、terminal、settings、

@@ -49,14 +49,15 @@ if [ -x "$ROOTFS/usr/bin/sudo" ] && [ -x "$ROOTFS/usr/lib/properos/sudo-gate" ];
     install -m 4755 "$ROOTFS/usr/lib/properos/sudo-gate" "$ROOTFS/usr/bin/sudo"
 fi
 
-log "dpkg 劫持（.deb 安装统一转 .ppkg）"
-if [ -x "$ROOTFS/usr/lib/properos/dpkg-shim" ] && [ -x "$ROOTFS/usr/lib/properos/deb2ppkg" ]; then
-    if [ ! -e "$ROOTFS/usr/bin/dpkg.real" ]; then
-        chroot "$ROOTFS" dpkg-divert --divert /usr/bin/dpkg.real --rename /usr/bin/dpkg \
-            >/dev/null 2>&1 || mv "$ROOTFS/usr/bin/dpkg" "$ROOTFS/usr/bin/dpkg.real"
-    fi
-    install -m 0755 "$ROOTFS/usr/lib/properos/dpkg-shim" "$ROOTFS/usr/bin/dpkg"
+# apt / dpkg 保持原样：25.x 起 apt 是默认包管理器，不再有 dpkg 劫持。
+# 这里只负责把旧镜像留下的 dpkg.real 还原、清掉已废弃的 shim。
+if [ -e "$ROOTFS/usr/bin/dpkg.real" ]; then
+    rm -f "$ROOTFS/usr/bin/dpkg"
+    mv "$ROOTFS/usr/bin/dpkg.real" "$ROOTFS/usr/bin/dpkg"
+    log "已还原被 dpkg-shim 劫持的 /usr/bin/dpkg"
 fi
+rm -f "$ROOTFS/usr/lib/properos/dpkg-shim" "$ROOTFS/usr/lib/properos/deb2ppkg"
+rm -rf "$ROOTFS/var/cache/properos/ppkg"
 
 log "内置 SSL CA 证书包"
 if [ ! -f "$ROOTFS/etc/ssl/certs/ca-certificates.crt" ]; then

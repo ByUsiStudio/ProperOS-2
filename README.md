@@ -13,14 +13,13 @@
 ## 一、目录结构
 ```text
 system/                       系统本体（原 properos-2.5 仓库）
-  src/                        引导、properd、papp、ppkg、shell、gfx、运行时（C）
-  apps/                       11 个应用源码（terminal/files/settings/clock/music/
-                              store/phone/camera/calc/notes/gallery）
+  src/                        引导（ProLoader/StBoot/bootctl）、properd、papp、ppkg、
+                              prokmg、prosd、sudo-gate（C / 汇编）
   build/arch/arm64/           构建流水线：00-env → 10-kernel → 20-rootfs →
                               30-initramfs → 40-image → 50-iso
   installer/                  图形安装器（installer.c）与 live 单元
   overlay/                    写入镜像的 etc/usr 定制文件（os-release、session、apt 等）
-  tools/                      ppkg-app.py（.ppkg 打包）、package-source.sh
+  tools/                      mok-enroll.sh（MOK 登记）、package-source.sh
   docs/                       设计与验证文档
   kernel/                     内核配置（properos_25.0.0_arm64_defconfig 等）
   site/                       官网工程（Node.js + EJS，npm start 运行）

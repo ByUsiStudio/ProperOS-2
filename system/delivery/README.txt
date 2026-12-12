@@ -41,36 +41,39 @@ ISO 是 UEFI 可启动安装镜像，卷标 PROPEROS2500，内置 El Torito EFI 
 
     sudo dd if=ProperOS-25.0.0-arm64.iso of=/dev/sdX bs=4M conv=fsync status=progress
 
-写入后从 U 盘启动，进入四步图形安装向导：
-    1. 选择磁盘        2. 确认分区方案（ESP / 只读系统 / 独立数据，A/B 双槽）
-    3. 设置用户与密码  4. 开始安装
+写入后从 U 盘启动，进入控制台安装向导（whiptail，键盘操作）：
+    1. 欢迎        2. 选择磁盘（整盘清除 / 手动分区）
+    3. 设备配置    4. 确认并写入
+启动后 GRUB 菜单停留 10 秒自动引导；内核与 live 根挂载约 20 秒，
+向导本身是文本界面，秒级出图，不需要 GPU。
 
-启动后 GRUB 菜单停留 10 秒自动引导；内核与 live 根挂载约 20 秒；
-图形安装器上屏需要 90-120 秒（Mesa 软件渲染，期间屏幕为黑属正常现象，
-不要断电或重复按键盘）。实机 GPU 可用时会明显更快。
-
-默认 rootless，密码可留空；首次启动进入 Plasma Mobile 而非桌面 shell。
+默认 root 密码可留空；首次启动进入 Plasma Mobile（KWin + Wayland），
+不再有自绘的 framebuffer 桌面。
 
 QEMU 快速试用（需要 AAVMF/EDK2 ARM64 固件）：
 
     qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 4096 \
       -bios /usr/share/AAVMF/AAVMF_CODE.fd \
       -drive file=ProperOS-25.0.0-arm64.iso,media=cdrom,readonly=on \
-      -device virtio-gpu-pci -device usb-kbd -device usb-tablet -vnc :1
+      -device virtio-gpu-gl-pci -device usb-kbd -device usb-tablet \
+      -display gtk,gl=on
+
+说明：`virtio-gpu-gl-pci` 走 virgl，KWin 有硬件 GL，桌面可直接点亮。
+宿主机没有 GL（或只能用 `-vnc`）时改用 `-device virtio-gpu-pci`，
+Mesa 会退回 `kms_swrast` 软件渲染，能出画面但明显卡顿；
+纯软件渲染下若 KWin 无法接管扫描输出，`properos-session` 会记录
+`journalctl -u properos-session` 并重启会话，不再回落到其它桌面。
 
 四、源码结构（source.zip 解压后为 ProperOS-25.0.0/）
 ------------------------------------------------------
 
-src/            ProLoader 引导、StBoot、properd 服务、papp 应用运行时、ppkg 包管理、bootctl、shell、setup
-src/gfx/        帧缓冲绘制、SDF 抗锯齿、evdev 触摸输入、即时模式控件
-src/jspk/       应用运行时：包读取（目录 / ZIP）、JSON 解析、声明式界面
-apps/           11 个系统应用源码（calc camera clock files message music phone settings store terminal welcome）
+src/            ProLoader 引导、StBoot、properd 服务、prosd 属性服务、papp、ppkg、bootctl、prokmg、sudo-gate
 build/          ARM64 构建脚本 00-env.sh → 10-kernel → 20-rootfs → 30-initramfs → 40-image → 50-iso
-installer/      安装脚本与 live init（图形安装器调用的后端）
-overlay/        根文件系统叠加层（systemd 单元、配置、EFI 引导器）
-tools/          字体烘焙、应用打包 ppkg-app.py、MOK 登记、源码打包
+installer/      安装脚本与 live init（whiptail 向导）
+overlay/        根文件系统叠加层（systemd 单元、会话启动器、配置、EFI 引导器）
+tools/          MOK 登记、商店签名密钥、源码打包
 docs/           架构、构建、验证、移植文档与截图
-site/           官网源码
+site/           官网工程
 kernel/         内核 defconfig
 
 重建流程（需 aarch64 交叉工具链与 qemu-user-static）：
@@ -81,13 +84,13 @@ kernel/         内核 defconfig
     bash build/arch/arm64/40-image.sh
     bash build/arch/arm64/50-iso.sh
 
-应用打包（.ppkg 为唯一格式，.jspk 已停止使用）：
+应用分发（.ppkg 为唯一格式）：
 
-    python3 tools/ppkg-app.py all apps build/apps     # 产出 build/apps/*.ppkg
-    ppkg install build/apps/properos-app-calc-25.0.0.ppkg
+    ppkg install <包名>.ppkg
 
 ppkg 目录结构：PKGINFO（元数据）+ FILES（逐文件清单与哈希，路径相对 payload/）+ payload/（实际文件）。
-安装位置 /opt/properos/apps/<name>/，shell 与桌面启动器都从该目录扫描。
+安装位置 /opt/properos/apps/<name>/；应用的 .desktop 落在 /usr/share/applications，
+由 Plasma 的应用抽屉扫描，作为普通 Wayland 客户端在 KWin 会话里开窗口。
 
 五、官网部署
 ------------
