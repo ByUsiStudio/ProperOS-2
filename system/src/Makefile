@@ -43,35 +43,9 @@ LIBPRO     := $(BIN)/libpro.a
 PROSD_SRC := prosd/main.c prosd/proto.c prosd/sysfs.c prosd/backends.c \
              prosd/permdb.c prosd/audit.c
 
-# 图形与控件层：安装器与桌面共用
-GFXSRC := gfx/gfx.c gfx/ui.c gfx/input.c
-GFXINC := -Igfx
-
-# .jspk 运行时额外带 Wayland 客户端后端（能作为窗口跑在 Plasma Mobile 里）
-JSPK_EXTRA := gfx/wl.c gfx/proto/xdg-shell-protocol.c gfx/proto/text-input-unstable-v3-protocol.c
-SYSROOT ?= /root/build/rootfs-arm64
-CFLAGS_DYN := $(filter-out -static,$(CFLAGS)) -DPROPEROS_WAYLAND
-ifeq ($(ARCH),arm64)
-# 动态链接必须对着目标 rootfs 的 glibc 编译，否则会生成依赖构建机
-# GLIBC_2.38+ 的二进制，在 Debian 12（2.36）上直接跑不起来。
-CFLAGS_DYN += --sysroot=$(SYSROOT)
-# 构建机上通常还装着 Ubuntu 的交叉 libc（/usr/aarch64-linux-gnu，2.39），
-# 它的头与库都排在 sysroot 前面，会把二进制绑到 2.39 的符号（__isoc23_*），
-# 拿到 Debian 12（2.36）上直接跑不起来。所以显式关掉默认搜索路径，
-# 只认目标 rootfs 的头与库。
-GCCINC := $(shell $(CC) -print-file-name=include)
-CFLAGS_DYN += -nostdinc -isystem $(GCCINC) \
-              -isystem $(SYSROOT)/usr/include/aarch64-linux-gnu \
-              -isystem $(SYSROOT)/usr/include
-WL_LIB := -L$(SYSROOT)/usr/lib/aarch64-linux-gnu -lwayland-client
-else
-WL_LIB := -lwayland-client
-endif
-
 TARGETS := $(BIN)/proloader $(BIN)/stboot $(BIN)/properd $(BIN)/papp \
-           $(BIN)/ppkg $(BIN)/properos-bootctl $(BIN)/properos-shell \
-           $(BIN)/properos-setup $(BIN)/properos-app $(BIN)/sudo-gate \
-           $(BIN)/properos-proloader $(BIN)/prokmg $(BIN)/prosd
+           $(BIN)/ppkg $(BIN)/properos-bootctl $(BIN)/sudo-gate \
+           $(BIN)/prokmg $(BIN)/prosd
 
 all: $(TARGETS)
 
