@@ -78,10 +78,6 @@ int  pro_phone_dial(const char *number);
 /* 日志：永不阻塞、永不失败；连不上时退化为 stderr */
 void pro_log(int level, const char *fmt, ...);
 
-/* 仅供 papp 使用：在 pivot_root 之后、setuid 之前注册沙箱根。
- * 其他进程调用会被 ProSD 以 E_PERM 拒绝。 */
-int  pro_register(const char *app_id, uint64_t root_dev, uint64_t root_ino);
-
 #ifdef __cplusplus
 }
 #endif

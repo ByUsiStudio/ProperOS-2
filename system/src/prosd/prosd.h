@@ -63,12 +63,12 @@ enum {
     PS_OP_PERM_CHECK   = 0x0301,
     PS_OP_PERM_REQUEST = 0x0302,
     PS_OP_PERM_LIST    = 0x0303,
-    PS_OP_PERM_REVOKE  = 0x0304,   /* papp remove / 安装器调用，仅 root */
+    PS_OP_PERM_REVOKE  = 0x0304,   /* 仅 root 可发（管理后台/安装器） */
     PS_OP_EV_SUBSCRIBE = 0x0401,
     PS_OP_EV_UNSUB     = 0x0402,
     PS_OP_LOG_WRITE    = 0x0501,
     PS_OP_PHONE_DIAL   = 0x0601,
-    PS_OP_REGISTER     = 0x0701,   /* papp 内部：注册沙箱根，仅 uid==0 的 papp 可发 */
+    PS_OP_REGISTER     = 0x0701,   /* 已废弃：沙箱随 papp 移除，保留 opcode 回 E_NOSUPPORT */
     PS_OP_ERR          = 0x0900
 };
 

@@ -43,8 +43,10 @@ LIBPRO     := $(BIN)/libpro.a
 PROSD_SRC := prosd/main.c prosd/proto.c prosd/sysfs.c prosd/backends.c \
              prosd/permdb.c prosd/audit.c
 
-TARGETS := $(BIN)/proloader $(BIN)/stboot $(BIN)/properd $(BIN)/papp \
-           $(BIN)/ppkg $(BIN)/properos-bootctl $(BIN)/sudo-gate \
+# 25.x 起系统的软件一律来自 Debian/KDE：自研的应用运行时 papp 与包管理器
+# ppkg 已移除，apt 就是默认包管理器，也不再有任何 dpkg 劫持/转包。
+TARGETS := $(BIN)/proloader $(BIN)/stboot $(BIN)/properd \
+           $(BIN)/properos-bootctl $(BIN)/sudo-gate \
            $(BIN)/prokmg $(BIN)/prosd
 
 all: $(TARGETS)
@@ -75,12 +77,6 @@ $(BIN)/obj/proto.o: prosd/proto.c prosd/prosd.h | $(BIN)
 
 $(BIN)/libpro.a: $(LIBPRO_OBJ)
 	$(AR) rcs $@ $^
-
-$(BIN)/papp: papp/papp.c $(LIBPRO) $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(INCS) -o $@ papp/papp.c $(LIBPRO) $(COMMON) $(LDFLAGS) -pthread
-
-$(BIN)/ppkg: ppkg/ppkg.c $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
 
 $(BIN)/properos-bootctl: bootctl/bootctl.c common/ed25519.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
@@ -119,21 +115,17 @@ $(BIN)/prokmg: $(wildcard $(PROKMG_SRC)/src/*.rs) $(PROKMG_SRC)/Cargo.toml $(PRO
 	cp $(PROKMG_TARGET_DIR)/$(PROKMG_TARGET)/release/prokmg $@
 
 install: all
-	install -d $(DESTDIR)/var/cache/properos/ppkg $(DESTDIR)/var/log/properos
+	install -d $(DESTDIR)/var/log/properos
 	install -Dm755 $(BIN)/proloader          $(DESTDIR)/usr/lib/properos/proloader
 	install -Dm755 $(BIN)/stboot             $(DESTDIR)/usr/lib/properos/stboot
 	install -Dm755 $(BIN)/properd            $(DESTDIR)/usr/sbin/properd
 	install -Dm755 $(BIN)/prosd              $(DESTDIR)/usr/sbin/prosd
 	install -Dm644 $(BIN)/libpro.a           $(DESTDIR)/usr/lib/libpro.a
 	install -Dm644 $(LIBPRO_HDR)             $(DESTDIR)/usr/include/libpro.h
-	install -Dm755 $(BIN)/papp               $(DESTDIR)/usr/bin/papp
-	install -Dm755 $(BIN)/ppkg               $(DESTDIR)/usr/bin/ppkg
 	install -Dm755 $(BIN)/properos-bootctl   $(DESTDIR)/usr/sbin/properos-bootctl
 	install -Dm755 $(BIN)/sudo-gate         $(DESTDIR)/usr/lib/properos/sudo-gate
 	install -Dm755 $(BIN)/prokmg             $(DESTDIR)/usr/bin/prokmg
 	install -Dm755 ../tools/mok-enroll.sh    $(DESTDIR)/usr/sbin/properos-mok-enroll
-	install -Dm755 ppkg/deb2ppkg.sh          $(DESTDIR)/usr/lib/properos/deb2ppkg
-	install -Dm755 ppkg/dpkg-shim.sh         $(DESTDIR)/usr/lib/properos/dpkg-shim
 
 # 解析器/哈希回归测试（需要宿主机 gcc；ASan 默认开启，SAN=0 关闭）
 test:

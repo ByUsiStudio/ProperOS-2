@@ -245,22 +245,6 @@ static void reply(int fd, const char *fmt, ...)
     ssize_t w = write(fd, end, 3); (void)w;
 }
 
-/* 异步启动应用：不能在守护进程里同步等待应用退出，否则整个
- * 服务管理器（包括 socket 响应）会被一个长驻应用卡住。
- * 用 execl 传参而不是 /bin/sh -c，避免应用 ID 里的元字符被解释。 */
-static int launch_app(const char *id)
-{
-    pid_t pid = fork();
-    if (pid < 0) { err("fork 失败: %s", strerror(errno)); return -1; }
-    if (pid == 0) {
-        setsid();
-        execl("/usr/bin/papp", "papp", "run", id, (char *)NULL);
-        _exit(127);
-    }
-    info("启动应用 %s (pid %d)", id, pid);
-    return 0;
-}
-
 static void handle_command(int fd)
 {
     char line[512] = {0};
@@ -290,9 +274,11 @@ static void handle_command(int fd)
 
     char name[64] = {0}, action[32] = {0};
     if (sscanf(cmd, "%31s %63s", action, name) == 2) {
-        /* launch 的目标是应用 ID，不要求先有同名服务 */
+        /* 应用由 KDE/apt 提供，properd 只管服务。旧协议里的 launch <app-id>
+         * 随着自研应用运行时 papp 一并移除，这里明确回一个错误，
+         * 避免旧脚本以为「启动成功但什么都没发生」。 */
         if (!strcmp(action, "launch")) {
-            reply(fd, launch_app(name) == 0 ? "OK 已启动" : "ERR 启动失败");
+            reply(fd, "ERR 应用启动已移除：请用桌面/apt 提供的方式启动");
             return;
         }
 

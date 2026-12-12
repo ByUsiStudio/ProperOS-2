@@ -32,8 +32,12 @@
 #define PATH_MAX_LEN 512
 
 /* /data 布局版本（H8）：写入 /data/schema，回滚到旧系统时用于协商。
- * 旧系统读到更高版本不会去解析新格式，而是进入安全模式。 */
-#define PROPEROS_DATA_SCHEMA 1
+ * 旧系统读到更高版本不会去解析新格式，而是进入安全模式。
+ *
+ * 1 → 2：新增 /data/overlay/<slot>/usr（apt 安装文件的可写层）。
+ *        旧系统不认识它，会看到「dpkg 数据库说装了、/usr 里却没有」，
+ *        所以靠版本号把它们拦到安全模式，而不是让它们带病启动。 */
+#define PROPEROS_DATA_SCHEMA 2
 
 /* ---------- 日志 ---------- */
 void plog_open(const char *ident);

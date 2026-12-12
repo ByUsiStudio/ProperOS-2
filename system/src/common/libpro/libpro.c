@@ -413,27 +413,6 @@ int pro_phone_dial(const char *number)
     return -PRO_ENOSUPPORT;      /* M3 */
 }
 
-/* papp 专用：注册沙箱根。ProSD 会校验 uid==0 且 exe 为 /usr/bin/papp。 */
-int pro_register(const char *app_id, uint64_t root_dev, uint64_t root_ino)
-{
-    if (!app_id || !*app_id) return -PRO_EINVAL;
-
-    pthread_mutex_lock(&g_lock);
-    ps_wr args;
-    ps_wr_init(&args, 0);
-    ps_wr_str(&args, app_id);
-    ps_wr_i64(&args, (int64_t)root_dev);
-    ps_wr_i64(&args, (int64_t)root_ino);
-
-    ps_args resp;
-    uint16_t st = 0;
-    int rc = rpc_locked(PS_OP_REGISTER, &args, &resp, &st);
-    pthread_mutex_unlock(&g_lock);
-
-    if (rc < 0) return rc;
-    return st == PS_OK ? 0 : -(int)st;
-}
-
 void pro_log(int level, const char *fmt, ...)
 {
     char msg[1024];

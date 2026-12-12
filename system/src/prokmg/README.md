@@ -11,7 +11,7 @@
 - `-x` 匹配 `/proc/<pid>/comm`，内核把 comm 截断到 **15 字节**，`startplasmamobile`（17 字符）实际是 `startplasmamobi`；
 - `startplasma-wayland`（19 字符）同理。
 
-于是 KWin 残留、抢走 DRM 输出，回落 framebuffer 桌面就是一屏黑 + 一个鼠标指针。
+于是 KWin 残留、抢走 DRM 输出，服务停不干净、下次会话就是一屏黑 + 一个鼠标指针。
 
 ProKmg 用 `/proc/<pid>/cmdline` 整串匹配 + `ProcKey{pid,starttime}` 防 PID 复用 + 重扫防 fork 逃逸，把这类"看起来杀了其实没杀"的情况变成**可观测的退出码**。
 
@@ -115,8 +115,9 @@ git apply ProKmg/integration/properos-session-prokmg.patch   # 在 properos-2 �
 ```
 
 补丁保留 `pkill -f` 兜底，所以镜像里没装 prokmg 也不会退化；
-`cleanup_session` 之后会 `prokmg wait` 等 KWin 真正退出再 `exec properos-shell`，
-避免 DRM master 还被占着就切 framebuffer。`examples/session-cleanup.sh` 是同款可 source 版本。
+`cleanup_session` 之后会 `prokmg wait` 等 KWin 真正退出，再退出本单元交由
+systemd 重启会话，避免 DRM master 还被占着下一次就点不亮。
+`examples/session-cleanup.sh` 是同款可 source 版本。
 
 ## CI
 

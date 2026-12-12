@@ -44,7 +44,7 @@ export const features = [
     icon: 'desktop',
     size: 'lg',
     title: '真正的 Plasma Mobile 桌面',
-    body: '桌面是 KDE Plasma Mobile 本体：KWin 合成、mobileshell、QuickSettings 与抽屉。无 GPU 时由 llvmpipe 软件渲染；没有 DRM 的环境自动落到自绘的 framebuffer 桌面。',
+    body: '桌面是 KDE Plasma Mobile 本体：KWin 合成、mobileshell、QuickSettings 与抽屉。无 GPU 时由 Mesa 的 kms_swrast 软件渲染；没有 DRM 设备时会话直接失败重试，不再有 fallback 桌面。',
     ticks: ['会话由 systemd 拉起，`plasmashellrc` 锁定 mobileshell', '触摸 / 鼠标 / 键盘走 Wayland seat，输入框由 KWin 拉起 Maliit 系统输入法'],
   },
   {
@@ -68,7 +68,7 @@ export const features = [
     title: '应用就是 ppkg 包',
     body: '开发一个应用 = 写 `manifest.json` 与界面 JSON，`ppkg-app.py build` 出一个 `.ppkg`，`ppkg install` 装到 `/opt/properos/apps`，桌面自动出现入口。渲染由 C 写的运行时完成，不使用 WebView。',
     ticks: [
-      '同一份包：会话里是 xdg-shell 窗口，裸机上是 framebuffer 全屏',
+      '应用作为 Wayland 客户端开窗口，输入与输入法由 KWin 统一投递',
       '数据与动作统一走 `nv_source` / `nv_action`',
       '应用不编译、不打包 WebView，包内只有描述与资源',
     ],
@@ -100,7 +100,7 @@ export const features = [
 ];
 
 export const layers = [
-  { idx: '01', title: '界面层', body: 'Plasma Mobile（KWin + mobileshell）· properos-shell 兜底 · properos-setup 安装器 · properos-app 应用运行时', tag: 'Qt / Wayland / fbdev' },
+  { idx: '01', title: '界面层', body: 'Plasma Mobile（KWin + mobileshell）· properos-session 会话 · whiptail 安装向导 · Wayland 应用', tag: 'Qt / Wayland / KDE' },
   { idx: '02', title: '系统层', body: 'properd 服务与应用管理（Unix socket，崩溃重启）· papp 沙箱 · ppkg 系统包 · apt 兼容层', tag: 'C · daemon' },
   { idx: '03', title: '运行层', body: 'systemd 单元 · podman（rootful、netavark、overlay、cgroup v2）· 网络与时间同步', tag: 'systemd · OCI' },
   { idx: '04', title: '引导层', body: 'ProLoader 槽选择与校验 · StBoot 数据分区与首启播种 · GRUB 2.06 arm64-efi', tag: 'initramfs' },

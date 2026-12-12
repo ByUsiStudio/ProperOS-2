@@ -328,59 +328,78 @@ static void bind_identity_files(void)
     }
 }
 
-/* 组装 /etc overlay。返回 1 表示 /etc 可写层已就位；0 表示失败，调用方
- * 退回「播种 + bind」的旧行为。
- * safe_mode/identity 不可用时 upper 放 tmpfs：系统能起来，但配置不持久化。 */
-static int setup_etc_overlay(int safe_mode, int identity_ok)
+/* 通用可写层：lower 是系统只读的 /<name>，upper/work 在
+ * /data/overlay/<slot>/<name>。用于 /etc（配置）与 /usr（apt 的落脚点）。
+ *
+ * persistent_ok  能否落 /data。false 时只有 volatile_ok 也 true 才退到 tmpfs：
+ *                /etc 必须退（否则系统起不来），/usr 不退——几百 MB 装进内存
+ *                没有意义，宁可让 apt 直接写系统分区并告警。
+ * mflags        /usr 不能带 MS_NOSUID：sudo 门禁与 passwd 都是 setuid，
+ *                加了 nosuid 会让它们直接失效。
+ *
+ * 返回 1 表示可写层已就位；0 表示没挂上，调用方按各自的旧行为兜底。 */
+static int setup_dir_overlay(const char *name, int persistent_ok, int volatile_ok,
+                             unsigned long mflags)
 {
     char lower[PATH_MAX_LEN], target[PATH_MAX_LEN];
     char upper[PATH_MAX_LEN], work[PATH_MAX_LEN];
-    snprintf(lower, sizeof(lower), "%s/etc", g_root);
-    snprintf(target, sizeof(target), "%s/etc", g_root);
+    snprintf(lower, sizeof(lower), "%s/%s", g_root, name);
+    snprintf(target, sizeof(target), "%s/%s", g_root, name);
+    if (!dir_exists(lower)) return 0;
 
-    if (safe_mode || !identity_ok) {
-        const char *tmpfs = "/run/etc-upper";
+    int is_volatile = 0;
+    if (!persistent_ok) {
+        if (!volatile_ok) {
+            warn("overlay /%s skipped: no persistent /data layer", name);
+            return 0;
+        }
+        const char *tmpfs = "/run/overlay-upper";
         mkdir_p(tmpfs, 0755);
         if (mount("tmpfs", tmpfs, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=64m") < 0 &&
             !mountinfo_mounted(tmpfs)) {
-            err("cannot create volatile /etc upper: %s", strerror(errno));
+            err("cannot create volatile /%s upper: %s", name, strerror(errno));
             return 0;
         }
-        snprintf(upper, sizeof(upper), "%s/upper", tmpfs);
-        snprintf(work,  sizeof(work),  "%s/work", tmpfs);
+        snprintf(upper, sizeof(upper), "%s/%s", tmpfs, name);
+        snprintf(work,  sizeof(work),  "%s/.%s-work", tmpfs, name);
+        is_volatile = 1;
     } else {
-        char base[PATH_MAX_LEN], legacy[PATH_MAX_LEN];
+        char base[PATH_MAX_LEN];
         snprintf(base, sizeof(base), "%s/%s/overlay/%s", g_root, DATA_MNT, g_slot);
         if (mkdir_p(base, 0755) < 0 && !dir_exists(base)) {
             err("cannot create %s: %s", base, strerror(errno));
             return 0;
         }
 
+        snprintf(upper, sizeof(upper), "%s/%s", base, name);
+        snprintf(work,  sizeof(work),  "%s/.%s-work", base, name);
+
         /* 旧版 /data/etc 是整棵副本：迁移成 upper，升级后至少保留用户改动。
          * 目标已存在（新布局已建过 upper）时不再覆盖。 */
-        snprintf(upper, sizeof(upper), "%s/etc", base);
-        snprintf(work,  sizeof(work),  "%s/.etc-work", base);
-        snprintf(legacy, sizeof(legacy), "%s/%s/etc", g_root, DATA_MNT);
-        if (!dir_exists(upper) && dir_exists(legacy)) {
-            if (rename(legacy, upper) == 0)
-                info("migrated legacy /data/etc into overlay upper");
-            else
-                warn("cannot migrate /data/etc into overlay upper: %s", strerror(errno));
+        if (!strcmp(name, "etc")) {
+            char legacy[PATH_MAX_LEN];
+            snprintf(legacy, sizeof(legacy), "%s/%s/etc", g_root, DATA_MNT);
+            if (!dir_exists(upper) && dir_exists(legacy)) {
+                if (rename(legacy, upper) == 0)
+                    info("migrated legacy /data/etc into overlay upper");
+                else
+                    warn("cannot migrate /data/etc into overlay upper: %s", strerror(errno));
+            }
         }
     }
 
     if (mkdir_p(upper, 0755) < 0 || mkdir_p(work, 0755) < 0) {
-        err("cannot create overlay upper/work: %s", strerror(errno));
+        err("cannot create /%s overlay upper/work: %s", name, strerror(errno));
         return 0;
     }
 
     char opts[3 * PATH_MAX_LEN];
     snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work);
-    if (mount("overlay", target, "overlay", MS_NOSUID | MS_NODEV, opts) < 0) {
-        warn("overlay /etc failed (%s), falling back to bind layer", strerror(errno));
+    if (mount("overlay", target, "overlay", mflags, opts) < 0) {
+        warn("overlay /%s failed (%s)", name, strerror(errno));
         return 0;
     }
-    info("overlay /etc ready (%s)", (safe_mode || !identity_ok) ? "volatile" : "persistent");
+    info("overlay /%s ready (%s)", name, is_volatile ? "volatile" : "persistent");
     return 1;
 }
 
@@ -812,7 +831,15 @@ int main(int argc, char **argv)
 
         /* /etc 用 overlayfs：lower 是系统只读副本，upper 按槽隔离。
          * 失败时退回旧行为（整棵播种 + bind），至少还能启动。 */
-        int etc_overlay = setup_etc_overlay(safe_mode, identity_ok);
+        int etc_overlay = setup_dir_overlay("etc", !safe_mode && identity_ok, 1,
+                                            MS_NOSUID | MS_NODEV);
+
+        /* /usr 同样挂一层 overlay：apt 是默认包管理器，装进来的文件必须落到
+         * /data，系统分区保持干净、能按槽回滚，而路径仍是 /usr/bin/...
+         * 必须在任何 /usr 下的二进制被执行前挂好，所以放在 seed_dir/bind_over
+         * 与 switch_root 之前。safe mode（/data 版本比本系统新）下不挂，
+         * 不去动未知布局的数据分区，交给用户决定继续或恢复出厂。 */
+        setup_dir_overlay("usr", !safe_mode, 0, 0);
 
         int ok_var  = seed_dir("var");
         int ok_home = seed_dir("home");

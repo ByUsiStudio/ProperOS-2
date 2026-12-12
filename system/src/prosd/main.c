@@ -7,7 +7,7 @@
  *
  * 安全要点：
  *   - socket 0666，但每条消息取 SCM_CREDENTIALS，主体按沙箱根 inode 判定
- *   - REGISTER 只接受 uid==0 且 exe 为 /usr/bin/papp 的进程
+ *   - REGISTER 已随自研应用运行时 papp 移除，调用回 E_NOSUPPORT
  *   - 协议层不存在「执行命令」opcode；外部命令固定 argv，不经过 shell
  */
 #define _GNU_SOURCE
@@ -92,6 +92,9 @@ typedef struct {
 } appreg_t;
 
 static ident_t  g_ident[PS_MAX_IDENT];
+/* 沙箱应用注册表：自研应用运行时 papp 移除后没有进程再往里注册，表永远为空，
+ * 于是 resolve_subject() 一律按 uid/exe 解析主体。保留结构与 PS_OP_REGISTER
+ * 的 opcode 只为兼容旧客户端的二进制协议（调用会回 PS_ENOSUPPORT）。 */
 static appreg_t g_reg[PS_MAX_REG];
 
 /* ---------------- 令牌桶 ---------------- */
@@ -149,16 +152,6 @@ static unsigned long long proc_starttime(pid_t pid)
         while (*p && *p != ' ') p++;
         if (i == 19) return strtoull(tok, NULL, 10);
     }
-    return 0;
-}
-
-static int proc_exe(pid_t pid, char *out, size_t cap)
-{
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
-    ssize_t n = readlink(path, out, cap - 1);
-    if (n <= 0) return -1;
-    out[n] = '\0';
     return 0;
 }
 
@@ -370,31 +363,6 @@ static void reg_prune(void)
             r->used = 0;
         }
     }
-}
-
-static void reg_add(const char *app_id, uint64_t dev, uint64_t ino, pid_t pid, unsigned long long start)
-{
-    appreg_t *slot = NULL;
-    for (int i = 0; i < PS_MAX_REG; i++) {
-        if (g_reg[i].used && !strcmp(g_reg[i].app_id, app_id)) { slot = &g_reg[i]; break; }
-    }
-    if (!slot) {
-        for (int i = 0; i < PS_MAX_REG; i++) {
-            if (!g_reg[i].used) { slot = &g_reg[i]; break; }
-        }
-    }
-    if (!slot) {
-        /* 表满：覆盖第一个，宁可让最老的注册失效 */
-        slot = &g_reg[0];
-        warn("应用注册表已满，覆盖 %s", slot->app_id);
-    }
-    memset(slot, 0, sizeof(*slot));
-    slot->used = 1;
-    snprintf(slot->app_id, sizeof(slot->app_id), "%s", app_id);
-    slot->dev = dev;
-    slot->ino = ino;
-    slot->pid = pid;
-    slot->start = start;
 }
 
 static int reg_match(pid_t pid, uint64_t dev, uint64_t ino, char *app_id, size_t cap)
@@ -716,62 +684,6 @@ static int op_perm_revoke(conn_t *c, uint32_t seq, const ps_args *args, const ch
     return PS_OK;
 }
 
-static int op_register(conn_t *c, uint32_t seq, const ps_args *args, const ps_cred *cred)
-{
-    char app_id[96];
-    int64_t dev = 0, ino = 0;
-    if (ps_arg_str(args, 0, app_id, sizeof(app_id)) != PS_OK) return PS_EINVAL;
-    if (ps_arg_i64(args, 1, &dev) != PS_OK || ps_arg_i64(args, 2, &ino) != PS_OK) return PS_EINVAL;
-
-    /* 沙箱内的 app 也能连上 ctl.sock，如果 REGISTER 不校验发送者，
-     * 它就能抢注一个指向自己根的假 app_id，从而冒充任意应用。 */
-    if (cred->uid != 0) {
-        audit_write("uid:?", "REGISTER", "uid != 0", PS_EPERM);
-        return PS_EPERM;
-    }
-    char exe[256];
-    if (proc_exe(cred->pid, exe, sizeof(exe)) < 0 || strcmp(exe, "/usr/bin/papp")) {
-        audit_write("system", "REGISTER", "exe != /usr/bin/papp", PS_EPERM);
-        return PS_EPERM;
-    }
-    if (!valid_app_id(app_id)) return PS_EINVAL;
-
-    char path[160], link[512];
-    struct stat st;
-
-    snprintf(path, sizeof(path), "/proc/%d/root", (int)cred->pid);
-    if (stat(path, &st) < 0) return PS_EINTERNAL;
-    if ((uint64_t)st.st_dev != (uint64_t)dev || (uint64_t)st.st_ino != (uint64_t)ino) {
-        audit_write("system", "REGISTER", "root inode 不匹配", PS_EPERM);
-        return PS_EPERM;
-    }
-
-    ssize_t n = readlink(path, link, sizeof(link) - 1);
-    if (n <= 0) return PS_EINTERNAL;
-    link[n] = '\0';
-
-    char expect[160];
-    snprintf(expect, sizeof(expect), PROSD_APP_DIR "/%s/", app_id);
-    if (strncmp(link, expect, strlen(expect))) {
-        audit_write("system", "REGISTER", link, PS_EPERM);
-        return PS_EPERM;
-    }
-
-    char manifest[256];
-    snprintf(manifest, sizeof(manifest), PROSD_APP_DIR "/%s/manifest.conf", app_id);
-    if (!file_exists(manifest)) return PS_ENOTFOUND;
-
-    unsigned long long start = proc_starttime(cred->pid);
-    reg_add(app_id, (uint64_t)dev, (uint64_t)ino, cred->pid, start);
-    info("注册应用沙箱 %s (pid %d)", app_id, (int)cred->pid);
-
-    ps_wr w;
-    ps_wr_init(&w, PS_OK);
-    ps_wr_str(&w, app_id);
-    conn_reply(c, seq, &w);
-    return PS_OK;
-}
-
 /* ---------------- 分发 ---------------- */
 
 static void dispatch(conn_t *c, const ps_cred *cred, uint32_t seq, const uint8_t *payload, size_t len)
@@ -822,9 +734,8 @@ static void dispatch(conn_t *c, const ps_cred *cred, uint32_t seq, const uint8_t
     case PS_OP_PERM_REVOKE:
         rc = op_perm_revoke(c, seq, args, subject);
         break;
-    case PS_OP_REGISTER:
-        rc = op_register(c, seq, args, cred);
-        break;
+    /* PS_OP_REGISTER 随自研应用运行时 papp 一起移除：没有沙箱进程需要注册。
+     * 保留 opcode 定义以兼容旧客户端，落到 default 回 PS_ENOSUPPORT。 */
     case PS_OP_CFG_GET:
     case PS_OP_CFG_SET:
     case PS_OP_CFG_DEL:
