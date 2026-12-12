@@ -10,12 +10,10 @@ ConditionPathExists=!/var/lib/properos/installed
 Type=simple
 # 切到空闲 VT 并解绑 fbcon，让安装器独占 framebuffer
 ExecStartPre=-/bin/sh -c 'chvt 7 2>/dev/null || true'
-# 内核参数里出现 properos.autoinstall= 时直接走无人值守安装脚本，
-# 否则启动图形向导。install.sh 自己会解析 properos.autoinstall / hostname /
-# password / blankpass，这样文档里的内核参数用法才真正生效。
-ExecStart=/bin/sh -c 'if grep -q "properos.autoinstall=" /proc/cmdline 2>/dev/null; then exec /usr/local/sbin/properos-install; else exec /usr/local/sbin/properos-setup; fi'
-# 图形安装器不可用（无 framebuffer）时回退到文本向导
-ExecStartPost=-/bin/sh -c 'true'
+# install.sh 自己解析内核参数：properos.autoinstall= 走无人值守，否则进入
+# 交互式 TUI 安装向导（whiptail）。properos.autoinstall / hostname /
+# password / blankpass 都在这里生效。
+ExecStart=/usr/local/sbin/properos-install
 Restart=no
 StandardInput=null
 StandardOutput=journal

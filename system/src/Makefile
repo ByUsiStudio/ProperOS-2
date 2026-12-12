@@ -100,34 +100,6 @@ $(HOSTBIN)/prosign: tools/prosign.c common/ed25519.c common/ed25519.h | $(HOSTBI
 
 host-tools: $(HOSTBIN)/prosign
 
-# 原生 .ppkg 应用（无 JSON UI）：apps-native/<名字>/main.c → build/<arch>/<名字>-native
-NATIVE_NAMES := $(notdir $(patsubst %/main.c,%,$(wildcard ../apps-native/*/main.c)))
-NATIVE_BINS  := $(addprefix $(BIN)/,$(addsuffix -native,$(NATIVE_NAMES)))
-
-# 终端原生应用额外链接真实 PTY/VT100 实现
-$(BIN)/terminal-native: ../apps-native/terminal/main.c ../apps-native/common/napp.c jspk/term.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h | $(BIN)
-	$(CC) $(CFLAGS_DYN) $(GFXINC) -I../apps-native/common -Ijspk $(INCS) -o $@ 	    ../apps-native/terminal/main.c ../apps-native/common/napp.c jspk/term.c $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
-
-$(BIN)/%-native: ../apps-native/%/main.c ../apps-native/common/napp.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h | $(BIN)
-	$(CC) $(CFLAGS_DYN) $(GFXINC) -I../apps-native/common $(INCS) -o $@ 	    ../apps-native/$*/main.c ../apps-native/common/napp.c $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
-
-native-apps: $(NATIVE_BINS)
-
-$(BIN)/properos-shell: shell/shell.c $(GFXSRC) gfx/font_atlas.h jspk/zip.c jspk/inflate.c jspk/json.c $(LIBPRO) $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(GFXINC) -Ijspk $(INCS) -o $@ shell/shell.c $(GFXSRC) jspk/zip.c jspk/inflate.c jspk/json.c $(LIBPRO) $(COMMON) $(LDFLAGS) -pthread
-
-$(BIN)/properos-setup: ui/installer.c $(GFXSRC) gfx/font_atlas.h $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(GFXINC) $(INCS) -o $@ ui/installer.c $(GFXSRC) $(COMMON) $(LDFLAGS)
-
-JSPKSRC := jspk/jspk.c jspk/zip.c jspk/inflate.c jspk/json.c jspk/native.c jspk/term.c
-
-$(BIN)/properos-app: $(JSPKSRC) $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS_DYN) $(GFXINC) -Ijspk $(INCS) -o $@ 	    $(JSPKSRC) $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
-
-# ProLoader 解锁命令（安装为 /usr/bin/proloader）
-$(BIN)/properos-proloader: unlock/proloader_cmd.c $(GFXSRC) $(JSPK_EXTRA) gfx/font_atlas.h $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS_DYN) $(GFXINC) $(INCS) -o $@ unlock/proloader_cmd.c 	    $(GFXSRC) $(JSPK_EXTRA) $(COMMON) -lm $(WL_LIB)
-
 # ---- prokmg（ProKmg 进程管理器，Rust）----
 # 目录 prokmg/ 是独立 crate，靠 cargo 构建（构建机需要 Rust 工具链）。
 # arm64 用 aarch64-unknown-linux-gnu + crt-static（见 prokmg/.cargo/config.toml），
@@ -146,18 +118,8 @@ $(BIN)/prokmg: $(wildcard $(PROKMG_SRC)/src/*.rs) $(PROKMG_SRC)/Cargo.toml $(PRO
 	    $(CARGO) build --release --locked --target $(PROKMG_TARGET)
 	cp $(PROKMG_TARGET_DIR)/$(PROKMG_TARGET)/release/prokmg $@
 
-# 打包系统应用（.ppkg）。从 25.0.0 起应用以 ppkg 交付：payload 里是
-# /opt/properos/apps/<名字>/ 与对应的 .desktop，安装即「把 payload 铺到 /」。
-apps:
-	python3 ../tools/ppkg-app.py all ../apps ../build/apps
-	python3 ../tools/ppkg-app.py bundle ../apps ../build/apps/properos-apps-25.0.0.ppkg
-
-install: all apps
+install: all
 	install -d $(DESTDIR)/var/cache/properos/ppkg $(DESTDIR)/var/log/properos
-	install -Dm644 ../build/apps/properos-apps-25.0.0.ppkg $(DESTDIR)/var/cache/properos/ppkg/
-	rm -rf ../build/apps-unpack && mkdir -p ../build/apps-unpack
-	tar -xzf ../build/apps/properos-apps-25.0.0.ppkg -C ../build/apps-unpack payload
-	cp -a ../build/apps-unpack/payload/. $(DESTDIR)/
 	install -Dm755 $(BIN)/proloader          $(DESTDIR)/usr/lib/properos/proloader
 	install -Dm755 $(BIN)/stboot             $(DESTDIR)/usr/lib/properos/stboot
 	install -Dm755 $(BIN)/properd            $(DESTDIR)/usr/sbin/properd
@@ -167,11 +129,7 @@ install: all apps
 	install -Dm755 $(BIN)/papp               $(DESTDIR)/usr/bin/papp
 	install -Dm755 $(BIN)/ppkg               $(DESTDIR)/usr/bin/ppkg
 	install -Dm755 $(BIN)/properos-bootctl   $(DESTDIR)/usr/sbin/properos-bootctl
-	install -Dm755 $(BIN)/properos-shell     $(DESTDIR)/usr/bin/properos-shell
-	install -Dm755 $(BIN)/properos-setup     $(DESTDIR)/usr/local/sbin/properos-setup
-	install -Dm755 $(BIN)/properos-app      $(DESTDIR)/usr/bin/properos-app
 	install -Dm755 $(BIN)/sudo-gate         $(DESTDIR)/usr/lib/properos/sudo-gate
-	install -Dm755 $(BIN)/properos-proloader $(DESTDIR)/usr/bin/proloader
 	install -Dm755 $(BIN)/prokmg             $(DESTDIR)/usr/bin/prokmg
 	install -Dm755 ../tools/mok-enroll.sh    $(DESTDIR)/usr/sbin/properos-mok-enroll
 	install -Dm755 ppkg/deb2ppkg.sh          $(DESTDIR)/usr/lib/properos/deb2ppkg
@@ -184,4 +142,4 @@ test:
 clean:
 	rm -rf build tests/build
 
-.PHONY: all install clean apps test native-apps host-tools
+.PHONY: all install clean test host-tools
