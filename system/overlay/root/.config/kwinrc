@@ -1,4 +1,6 @@
 [Compositing]
+# 合成必须开着：关掉就等于只剩一个黑背景。
+Enabled=true
 # 移动合成器：软件/虚拟 GPU 下保持 OpenGL 后端，避免退回 QPainter（新版已删除）
 Backend=OpenGL
 OpenGLIsUnsafe=false

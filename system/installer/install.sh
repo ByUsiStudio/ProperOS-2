@@ -604,6 +604,18 @@ setup_services() {
 
     # 桌面：安装完成就进 Plasma Mobile。properos-session 负责起
     # startplasmamobile（KWin + mobileshell）；25.x 起不再提供 framebuffer 兜底。
+    #
+    # 防御：live 环境为了独占 tty1，会把会话单元与 getty mask 成 /dev/null。
+    # 若拷贝源取错（回落到 "/"）把这两个 mask 带进目标系统，开机会是没有
+    # 任何会话的黑屏——tty1 既没有 getty 也没有桌面，且没有任何提示。
+    local mask
+    for mask in properos-session.service getty@tty1.service; do
+        local mf="$MNT/etc/systemd/system/$mask"
+        if [ -L "$mf" ] && [ "$(readlink "$mf")" = "/dev/null" ]; then
+            rm -f "$mf"
+            c_warn "Removed /dev/null mask on $mask (live-only)"
+        fi
+    done
     local gwants="$MNT/etc/systemd/system/graphical.target.wants"
     mkdir -p "$gwants"
     if [ -f "$MNT/usr/lib/systemd/system/properos-session.service" ]; then

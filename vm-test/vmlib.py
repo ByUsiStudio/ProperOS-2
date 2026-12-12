@@ -14,6 +14,27 @@ SCREEN = os.environ.get("VM_SCREEN", "1280x800")
 NIC = os.environ.get("VM_NIC", "none")
 EXTRA = os.environ.get("VM_EXTRA", "")
 
+# GPU 后端：Plasma 6 的 KWin 只有 OpenGL 后端（QPainter 已删除）。宿主没有
+# virgl 时 Mesa 只能退回 kms_swrast，而 kms_swrast 在 KWin 已持有 DRM master
+# 的 card 上申请 dumb buffer 会被拒（CREATE_DUMB: permission denied），
+# 结果是「kwin_wayland 活着、屏幕全黑只剩鼠标」。这不是客户机的问题，
+# 必须在宿主侧给 GL。
+#
+# VM_GL=1  强制 virtio-gpu-gl-pci（宿主 QEMU 必须带 virglrenderer）
+# VM_GL=0  旧的 virtio-gpu-pci（仅软件渲染，桌面基本必然黑屏，仅供串口调试）
+# 未设置时自动探测：QEMU 支持 virtio-gpu-gl-pci 就用它。
+def _qemu_has_gl():
+    try:
+        out = subprocess.run(["qemu-system-aarch64", "-device", "help"],
+                             capture_output=True, text=True, timeout=20).stdout
+        return "virtio-gpu-gl-pci" in out
+    except Exception:
+        return False
+
+
+_gl_env = os.environ.get("VM_GL", "auto")
+USE_GL = _qemu_has_gl() if _gl_env == "auto" else _gl_env not in ("0", "no", "false")
+
 os.makedirs(OUT, exist_ok=True)
 if not os.environ.get("VM_KEEP_DISK"):
     subprocess.run(["qemu-img", "create", "-f", "qcow2", DISK, "8G"],
@@ -39,7 +60,8 @@ if PAYLOAD and os.path.exists(PAYLOAD):
     args += ["-drive", f"if=none,id=hd1,file={PAYLOAD},format=raw,readonly=on",
              "-device", "virtio-blk-pci,drive=hd1"]
 args += [
-    "-device", f"virtio-gpu-pci,xres={w},yres={h}",
+    "-device", (f"virtio-gpu-gl-pci,xres={w},yres={h}" if USE_GL
+                else f"virtio-gpu-pci,xres={w},yres={h}"),
     "-device", "virtio-keyboard-pci",
     "-device", "virtio-tablet-pci",
 ]
@@ -50,9 +72,15 @@ if not os.environ.get("VM_NO_CD"):
 args += [
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-qmp", f"unix:{QMP},server,nowait",
-    "-vnc", "127.0.0.1:7",
-    "-nic", NIC,
 ]
+if USE_GL:
+    # egl-headless 提供 GL 上下文，同时保留 VNC 观察窗口；QMP screendump
+    # 在两种显示后端下都能取到当前画面。
+    args += ["-display", os.environ.get("VM_DISPLAY", "egl-headless"),
+             "-vnc", "127.0.0.1:7"]
+else:
+    args += ["-vnc", "127.0.0.1:7"]
+args += ["-nic", NIC]
 if EXTRA:
     args += EXTRA.split()
 

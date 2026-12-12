@@ -24,7 +24,7 @@ ExecStart=/bin/sh /usr/bin/properos-session
 # PAMName=login 会让 pam_systemd 把 startplasma/kwin/plasmashell 放进 logind
 # session scope——它们因此逃出本单元的 cgroup（systemctl status 里 Tasks: 0），
 # systemd 停服务时收不到。残留的 KWin 会继续占着 DRM master 和 tty1，
-# 下次会话（或兜底桌面）就拿不到显示。停止时按名字收尸。
+# 下次会话就拿不到显示。停止时按名字收尸。
 # 注意不能写 pkill -x startplasmamobile / startplasma-wayland：comm 被内核
 # 截断到 15 字节，按 comm 精确匹配永远打不中。统一交给脚本的 --cleanup。
 ExecStop=-/bin/sh /usr/bin/properos-session --cleanup

@@ -1,11 +1,12 @@
-// ProperOS 25.0.0 — 所有 Debian 包都先转成 .ppkg 再落地
+// ProperOS 25.0.0 — apt 是默认包管理器，不做任何拦截
 //
-// apt 调用 dpkg 时会把 DPkg::Options 与 --status-fd 放在动作前面，例如
-//   dpkg --force-confdef --force-confold --status-fd 12 --unpack foo.deb
-// dpkg-shim 会扫描完整参数表找到 --unpack/-i，再逐个 deb2ppkg → ppkg install。
-// 这样系统里有统一的包视图（ppkg list 能同时看到原生包与 Debian 包），
-// 也能在转换阶段拦掉会破坏引导的包。
-Dir::Bin::dpkg "/usr/lib/properos/dpkg-shim";
+// 25.x 起系统软件一律来自 Debian/KDE：自研的应用运行时（papp）与包管理器
+// （ppkg）已移除，也不再有任何 dpkg 劫持。apt / dpkg 走原装路径，
+// `apt install` 与 `dpkg -i` 的行为和 Debian 完全一致。
+//
+// 安装位置：StBoot 给 /usr 挂了一层 overlayfs（upper 在 /data），
+// apt 装进来的文件物理落在数据分区，系统分区保持干净、可 A/B 回滚；
+// /etc 同样是 overlay，dpkg 数据库在 /data/slots/<slot>/dpkg，按槽隔离。
 
 // 配置冲突不弹交互，保留管理员已有配置
 DPkg::Options {

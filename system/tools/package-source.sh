@@ -14,7 +14,7 @@ trap cleanup EXIT
 
 mkdir -p "$STAGE/$NAME"
 cd "$ROOT"
-cp -a README.md NOTICE .gitignore src apps build installer overlay tools docs kernel site \
+cp -a README.md NOTICE .gitignore src build installer overlay tools docs kernel site \
       "$STAGE/$NAME/"
 # CHANGELOG 放在仓库根目录，与 GitHub Release 的发布标识一起维护
 cp -a ../CHANGELOG.md "$STAGE/$NAME/"
@@ -35,31 +35,25 @@ find "$STAGE/$NAME/docs" -name '*.pdf' -delete 2>/dev/null || true
     echo "Package date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     echo
     echo "Contents:"
-    echo "  src/        ProLoader / StBoot / properd / papp / ppkg / bootctl / shell / setup"
-    echo "  src/gfx/    帧缓冲绘制、SDF 抗锯齿、evdev 触摸输入、即时模式控件"
-    echo "  src/jspk/   应用运行时：包读取（目录 / ZIP）+ JSON + 声明式界面"
-    echo "  apps/       11 个系统应用的源码（manifest.json + 界面 JSON，打成 .ppkg 交付）"
+    echo "  src/        ProLoader / StBoot / properd / papp / ppkg / bootctl / prokmg / prosd"
     echo "  build/      ARM64 构建脚本"
-    echo "  installer/  安装脚本与 live init（图形安装器调用）"
+    echo "  installer/  安装脚本与 live init（whiptail 向导 + initramfs /init）"
     echo "  overlay/    系统根文件系统叠加层（systemd 单元、配置、EFI 引导器）"
-    echo "  tools/      字体烘焙、应用打包（ppkg-app.py）、MOK 登记、源码打包"
+    echo "  tools/      MOK 登记、商店签名密钥、源码打包"
     echo "  docs/       架构、构建、验证、移植文档与截图"
     echo "  site/       官网源码（index.html + assets）"
     echo "  kernel/     内核 defconfig"
     echo
     echo "Build:"
     echo "  bash build/arch/arm64/10-kernel.sh   # 需要 aarch64 交叉工具链 + qemu-user-static"
-    echo "  bash build/arch/arm64/20-rootfs.sh   # 内部会 make 组件并安装 .ppkg 应用"
+    echo "  bash build/arch/arm64/20-rootfs.sh   # 内部会 make 组件并安装系统包"
     echo "  bash build/arch/arm64/30-initramfs.sh"
     echo "  bash build/arch/arm64/40-image.sh    # 生成预装磁盘镜像"
     echo "  bash build/arch/arm64/50-iso.sh      # 生成安装 ISO"
     echo
-    echo "Package apps:"
-    echo "  python3 tools/ppkg-app.py all apps build/apps   # apps/* -> build/apps/*.ppkg"
-    echo
     echo "Install layout:"
     echo "  /opt/properos/apps/<name>/   ppkg 应用（PKGINFO + FILES + payload/）"
-    echo "  .jspk 已停止使用，应用统一以 .ppkg 分发"
+    echo "  应用运行在 KWin/Wayland 会话里，作为普通 Wayland 客户端开窗口"
 } > "$STAGE/$NAME/BUILD-INFO.txt"
 
 ( cd "$STAGE/$NAME" && find . -type f ! -name SHA256SUMS -print0 \

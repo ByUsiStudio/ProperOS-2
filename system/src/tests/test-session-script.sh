@@ -131,6 +131,71 @@ pass "primary 点亮 → 0（画面在）"
 [ "$(case_rc "$BLACK")" = 1 ] || fail "只有 cursor plane 时应判 1（dpms=On 也是黑的）"
 pass "只有 cursor plane → 1（不算点亮）"
 
+# issue #3 的实测硬件就是这样：virtio-gpu 用 drm_universal_plane_init(..., NULL)
+# 建 plane，内核命名成 plane-31，名字里没有 primary。按名字判会一路「无法判定」
+# → 当成亮着 → 黑屏永远不被发现。这两个 fixture 就是钉住这一点。
+GENERIC_LIT=$(fixture generic-lit "$(cat <<'EOF'
+crtc[40]: plane-31
+	enable=1
+	active=1
+
+connector[41]: Virtual-1
+	crtc=plane-31
+	status=connected
+
+plane[42]: plane-31
+	crtc=plane-31
+	fb=38
+	crtc-pos=720x1280+0+0
+
+plane[43]: plane-32
+	crtc=plane-31
+	fb=39
+	crtc-pos=64x64+328+608
+EOF
+)")
+
+GENERIC_CURSOR=$(fixture generic-cursor "$(cat <<'EOF'
+crtc[40]: plane-31
+	enable=1
+	active=1
+
+connector[41]: Virtual-1
+	crtc=plane-31
+	status=connected
+
+plane[42]: plane-31
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+
+plane[43]: plane-32
+	crtc=plane-31
+	fb=39
+	crtc-pos=64x64+328+608
+EOF
+)")
+
+OLDKERN=$(fixture oldkern "$(cat <<'EOF'
+crtc[40]: plane-31
+	enable=1
+	active=1
+
+plane[42]: plane-31
+	crtc=plane-31
+	fb=38
+EOF
+)")
+
+[ "$(case_rc "$GENERIC_LIT")" = 0 ] || fail "plane 名字是 plane-31、但目标区是整屏时应判 0"
+pass "通用 plane 名 + 整屏目标区 → 0（不看名字）"
+
+[ "$(case_rc "$GENERIC_CURSOR")" = 1 ] || fail "plane 名字是 plane-31、primary 无 fb 且只有 cursor 时应判 1"
+pass "通用 plane 名 + 只有 cursor → 1（issue #3 的黑屏能被发现）"
+
+[ "$(case_rc "$OLDKERN")" = 2 ] || fail "旧内核不打印 crtc-pos、名字也不含 primary 时应判 2"
+pass "无几何信息 + 无 primary 名字 → 2（不误判）"
+
 [ "$(case_rc "$INACTIVE")" = 1 ] || fail "CRTC 未激活时应判 1"
 pass "CRTC 未激活 → 1"
 
@@ -145,6 +210,36 @@ pass "没有 state → 2"
 PROKMG=/nonexistent/prokmg sh "$SESSION" --cleanup >/dev/null 2>&1 \
     || fail "--cleanup 在缺 prokmg 时应返回 0"
 pass "--cleanup 缺 prokmg 也不报错"
+
+# ---- 4b. fbcon / vtconsole 必须让出扫描输出 ----
+# 内核用 CONFIG_DRM_CLIENT_DEFAULT="fbdev" 构建，fbcon 以 DRM client 身份占着
+# primary plane。不解绑的话 KWin 拿不到实际显示，屏幕全黑只剩鼠标指针。
+n_unbind=$(strip_comments "$SESSION" | grep -n 'bind_vtconsole 0' | head -1 | cut -d: -f1)
+n_launch=$(strip_comments "$SESSION" | grep -n 'startplasmamobile &' | head -1 | cut -d: -f1)
+[ -n "$n_unbind" ] || fail "properos-session 启动合成器前没有解绑 vtconsole（fbcon 会占着 primary plane）"
+[ -n "$n_launch" ] || fail "找不到 startplasmamobile 的启动点"
+[ "$n_unbind" -lt "$n_launch" ] || fail "vtconsole 解绑必须发生在 startplasmamobile 之前"
+strip_comments "$SESSION" | grep -q 'bind_vtconsole 1' \
+    || fail "会话失败/退出时没有把 vtconsole 绑回来（会留下纯黑屏且看不到任何提示）"
+pass "启动前解绑 fbcon、失败后绑回控制台"
+
+# ---- 4c. 失败不能无限重试刷黑屏 ----
+strip_comments "$SESSION" | grep -q 'FAIL_LIMIT' \
+    || fail "会话失败缺少次数上限，systemd 会无限重启并反复刷黑屏"
+pass "会话失败有次数上限，超出后停在可登录的 tty2"
+
+# ---- 4d. 就绪超时不能再给虚拟 GPU 开短超时 ----
+# issue #3 实测 QEMU/TCG 上 KWin 要 3 分钟才起来；原来虚拟 GPU 走 90 秒，
+# KWin 还在初始化就被判失败、清掉，迟到的 startplasma 又拉起新的 KWin，
+# 正好复现「进程并存 + 黑屏」。既然已经没有兜底桌面，多等只会更安全。
+strip_comments "$SESSION" | grep -q 'DEFAULT_READY=240' \
+    || fail "KWin 就绪超时不足 240 秒（TCG 上 KWin 可达 3 分钟）"
+if strip_comments "$SESSION" | grep -qE 'DEFAULT_READY=([0-9]{1,2}|1[0-9]{2})\b'; then
+    fail "properos-session 仍给虚拟 GPU 开短就绪超时"
+fi
+strip_comments "$SESSION" | grep -q 'PROPEROS_PLASMA_SHELL_TIMEOUT' \
+    || fail "plasmashell 等待时间不可配置（TCG 上会误杀）"
+pass "KWin/plasmashell 等待时间够 TCG 用，且可配置"
 
 # ---- 5. 安装器空密码 root 三件套 ----
 for pat in 'passwd -d root' 'nullok' 'securetty' 'autologin root'; do
