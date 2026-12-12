@@ -19,10 +19,7 @@ $out = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Force $out | Out-Null
 
 $cases = @(
-    @{ n = 'sha256';  s = @('tests/test_sha256.c', 'common/sha256.c') },
-    @{ n = 'json';    s = @('tests/test_json.c', 'jspk/json.c') },
-    @{ n = 'inflate'; s = @('tests/test_inflate.c', 'jspk/inflate.c') },
-    @{ n = 'zip';     s = @('tests/test_zip.c', 'jspk/zip.c', 'jspk/inflate.c') }
+    @{ n = 'sha256';  s = @('tests/test_sha256.c', 'common/sha256.c') }
 )
 
 $failed = 0
@@ -31,7 +28,7 @@ foreach ($c in $cases) {
     $src = @($c.s | ForEach-Object { Join-Path $root $_ })
     Write-Host "== $($c.n)"
     & $Zig cc -target wasm32-wasi -O1 -std=gnu11 -Wall -Wextra `
-        "-I$root/common" "-I$root/jspk" -o $wasm @src
+        "-I$root/common" -o $wasm @src
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[BUILD FAIL] $($c.n)"
         $failed++

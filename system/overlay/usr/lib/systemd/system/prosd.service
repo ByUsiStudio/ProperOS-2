@@ -3,7 +3,6 @@ Description=ProperOS System Daemon（属性 / 配置 / 权限）
 Documentation=man:prosd(8)
 Requires=prosd.socket
 After=prosd.socket local-fs.target
-Before=properos-shell.service
 ConditionPathExists=/usr/sbin/prosd
 
 [Service]

@@ -3,7 +3,7 @@ Description=ProperOS console font (80x25 Unicode)
 Documentation=file:///usr/share/doc/properos/README.md
 DefaultDependencies=no
 After=local-fs.target
-Before=getty@tty1.service getty@tty2.service properos-shell.service
+Before=getty@tty1.service getty@tty2.service
 ConditionPathExists=/usr/local/sbin/properos-tty-console
 
 [Service]

@@ -2,7 +2,6 @@
 Description=ProperOS service and application manager
 Documentation=man:properd(8)
 After=local-fs.target
-Before=properos-shell.service
 ConditionPathExists=/usr/sbin/properd
 
 [Service]

@@ -1,12 +1,9 @@
 #!/bin/sh
 # ProperOS session launcher —— 启动真正的 Plasma Mobile（KWin + mobileshell）
 #
-# 有 DRM 设备时由 properos-session.service 调起；KWin 起不来（无 GL、权限、
-# 驱动问题）就回落到 framebuffer 版 properos-shell，保证设备永远有可用界面。
-#
-# 虚拟 GPU（virtio-gpu / qxl / bochs 等，无 virgl）默认直接走 framebuffer：
-# 这类设备上 KWin 会退回 legacy setcrtc，进程健康但扫描输出是黑的。
-# 要在虚拟设备上硬试 Plasma：PROPEROS_FORCE_PLASMA=1。
+# 由 properos-session.service 调起，启动 Plasma Mobile（KWin Wayland + mobileshell）。
+# KWin/Plasma 起不来（无 GL、权限、驱动问题）时记录日志并退出，交由 systemd
+# 重试——25.x 起彻底拥抱 KWin + Wayland，不再提供 framebuffer 兜底桌面。
 #
 # 停服务时由单元调用 `properos-session --cleanup`（prokmg 收尸 + pkill -f 兜底）。
 #
@@ -77,7 +74,7 @@ cleanup_session() {
     done
 }
 
-# KWin 必须真正退出，DRM master 才会释放给 framebuffer 桌面。
+# KWin 必须真正退出，DRM master 才会释放，下次会话才拿得到显示。
 wait_kwin_gone() {
     if ! command -v "$PROKMG" >/dev/null 2>&1; then
         n=0
@@ -124,33 +121,15 @@ plasmashell_alive() {
     "$PROKMG" alive --match-field comm --match '^plasmashell$' >/dev/null 2>&1
 }
 
+# KWin/Plasma 起不来时：已彻底拥抱 KWin + Wayland，不再回落到 framebuffer
+# 桌面（properos-shell）。清理残留会话进程后退出，交由 systemd 按 Restart=
+# 重试；连续失败后服务进入 failed，用户可在 tty 登录排查。
 start_shell() {
-    echo "properos-session: $1，使用 framebuffer 桌面" >&2
+    echo "properos-session: $1" >&2
+    echo "properos-session: 无法启动 KWin/Plasma，且已禁用 framebuffer 兜底，退出交由 systemd 重试" >&2
     cleanup_session
     wait_kwin_gone
-
-    # 收尸一次不够：startplasma-wayland 在前几秒还可能 fork 出新的 KWin
-    # （KCrash 重启循环、systemd 模式的延迟拉起），而 exec 之后本进程已经
-    # 没法再兜底，迟到的 KWin 会抢走 DRM master 把 framebuffer 桌面刷黑。
-    # 留一个有限时长的看门狗：接管后 60 秒内只要又看到会话进程就再收一次。
-    shell_janitor &
-
-    sleep 1
-    # fbcon 只在前台 VT 上重绘；切到空闲 VT，避免被控制台输出一帧帧盖掉
-    chvt 7 2>/dev/null || true
-    exec /usr/bin/properos-shell
-}
-
-shell_janitor() {
-    n=0
-    while [ "$n" -lt 12 ]; do
-        sleep 5
-        n=$((n + 1))
-        launcher_alive || kwin_alive || plasmashell_alive || continue
-        echo "properos-session: 看门狗发现迟到的会话进程，再清一次" >&2
-        cleanup_session
-        wait_kwin_gone
-    done
+    exit 1
 }
 
 # ---- 扫描输出判定 ----
@@ -270,15 +249,14 @@ case "${1:-}" in
         ;;
 esac
 
-# 没有 DRM 设备就没有 Wayland 可谈，直接交给 framebuffer 桌面
+# 没有 DRM 设备就没有 Wayland 可谈，记录并退出交由重试
 if [ ! -e /dev/dri/card0 ]; then
     start_shell "没有 /dev/dri/card0"
 fi
 
 # ---- 识别虚拟 GPU ----
-# 原生应用走不走 Wayland 由应用自己决定（gfx_open 先试 wl_open，失败才退
-# /dev/fb0），跟会话脚本选哪条桌面路径无关；这里只负责把设备类型认出来，
-# 交给下面的白名单短路使用。
+# 这里只负责把设备类型认出来，用于调整下面的启动就绪超时（虚拟 GPU 上
+# KWin 软件渲染起得慢）。
 drm_ids() {
     if [ -r /sys/class/drm/card0/device/uevent ]; then
         cat /sys/class/drm/card0/device/uevent 2>/dev/null
@@ -293,23 +271,12 @@ case "$DRM_IDS" in
     # virtio-gpu（PCI 1af4:1050）/ qxl / bochs / vmwgfx / vboxvideo / vkms
     *virtio_gpu*|*PCI_ID=1AF4:1050*|*qxl*|*bochs*|*vmwgfx*|*vboxvideo*|*vkms*)
         VIRTUAL_GPU=1
-        echo "properos-session: 检测到虚拟 GPU（无 virgl 时走 framebuffer）" >&2
+        echo "properos-session: 检测到虚拟 GPU（无 virgl 时走软件渲染）" >&2
         ;;
 esac
 
-# ---- 虚拟 GPU（无 virgl）直接走 framebuffer ----
-# virtio-gpu / qxl / bochs / vmwgfx 在没有 virgl 的宿主上，KWin 会关掉
-# atomic modesetting 退回 legacy setcrtc：kwin_wayland 与 plasmashell 全都
-# 健康、connector 的 dpms 还是 On，但 primary plane 上没有任何真实内容，
-# 屏幕是黑的（只剩 cursor plane 在刷），这就是 crosvm / QEMU 上
-# 「黑屏 + 鼠标」的成因。这种「进程活着但画面是黑的」没法从 sysfs 判定，
-# 只能按设备白名单绕开：虚拟 GPU 默认直接起 framebuffer 桌面。
-# 有 virgl 或想在虚拟设备上硬试 KWin：PROPEROS_FORCE_PLASMA=1。
-# （25.0.0 曾经删掉这段短路，结果 v5 在两个 VMM 上都复现黑屏。）
-if [ "$VIRTUAL_GPU" = "1" ] && [ "${PROPEROS_FORCE_PLASMA:-0}" != "1" ] \
-        && [ -x /usr/bin/properos-shell ]; then
-    start_shell "虚拟 GPU（无 virgl），KWin 无法点亮扫描输出"
-fi
+# 虚拟 GPU（无 virgl）仍尝试启动 Plasma：Mesa 会退回 kms_swrast 软件渲染。
+# 起得慢 / 点不亮时，由下面的就绪看门狗判定并退出重试（不再短路到 framebuffer）。
 
 UID_N=$(id -u)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_N}"
@@ -388,10 +355,8 @@ else
 fi
 
 # ---- 运行时看门狗 ----
-# 真机上 KWin 初始化通常 1-10 秒，给足 240 秒。虚拟 GPU 默认已经短路到
-# framebuffer（只有 PROPEROS_FORCE_PLASMA=1 才走到这里），按真机给足时间：
-# TCG 模拟下 KWin 起得很慢，点不亮仍由下面的看门狗回落。
-# 90/10 这一支只在虚拟 GPU 且 /usr/bin/properos-shell 缺失时才会用到。
+# 真机上 KWin 初始化通常 1-10 秒，给足 240 秒。虚拟 GPU（软件渲染）走 90/10
+# 的较短超时：起得慢，但仍在这条路径上尝试，点不亮由下面的看门狗判定退出。
 if [ "$VIRTUAL_GPU" = "1" ] && [ "${PROPEROS_FORCE_PLASMA:-0}" != "1" ]; then
     DEFAULT_READY=90
     DEFAULT_POST=10
