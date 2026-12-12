@@ -3,8 +3,7 @@
 ---
 
 > 软件设计方案
-
-- [**design-proposal**](/design-proposal)
+> - [**design-proposal**](/design-proposal)
 
 ---
 
