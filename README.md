@@ -8,7 +8,7 @@
 
 > 软件设计方案
 
-- [**ProKmg**](/design-proposal/ProKmg.md)
+- [**design-proposal**](/design-proposal)
 
 ---
 
