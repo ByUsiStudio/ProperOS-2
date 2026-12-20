@@ -1,10 +1,11 @@
-# ProLoader + StBoot 引导链优化方案
+# ProLoader + StBoot 引导链优化方案（v2.1）
 
-> 版本 v2.0 · 2026-12-09 · 适用 ProperOS 25.0.0 (Two Dot Five) arm64
+> 版本 v2.1 · 2026-12-12 · 适用 ProperOS 25.0.0 (Two Dot Five) arm64
 > 范围：GRUB → initramfs(/init=ProLoader) → StBoot → switch_root → systemd 全链路
 > 依据：`src/proloader/proloader.c`(545) `src/stboot/stboot.c`(457) `src/bootctl/bootctl.c`(211)
 >       `overlay/usr/lib/properos/firstboot` `build/arch/arm64/30-initramfs.sh` `40-image.sh`
 > 前置：第 2 节 29 个缺陷（C6/H9/M10/L4）均已给处置，第 8 节列出残余风险
+> **v2.1 新增**：第 13 节 多卷组与分区感知启动（macOS 式启动菜单）；第 14 节 卷组元数据与系统/数据卷区分；第 15 节 安全重装与数据抹除流程；第 16 节 实施阶段与验收用例补充
 
 ---
 
@@ -351,3 +352,167 @@ GRUB（menuentry 只保留：正常 / 详细日志 / 恢复模式）
 | R5 | `/data` 扩容需要改分区表 | 存量设备无法原地扩容 | 保留 1 GiB 时按 §5 裁剪；新镜像默认 4 GiB | M2 |
 
 > 结论：在当前代码上，**C1 使 A/B 机制在正常使用中必然误判并最终锁死设备，H9 让"回滚"从一开始就无处可去**，这是必须先修的；C2 让设备进入无法自救的重启循环；C3/C5 让校验在安全语义上不成立。三处修完，A/B 才真正可用，其余优化才有意义。
+
+---
+
+## 13. 多卷组与分区感知启动（v2.1 新增 · macOS 式启动菜单）
+
+### 13.1 目标
+
+在现有"单 ESP + 单系统卷 + 单数据卷"基础上，支持**多个卷组（Volume Group）**，每个卷组 = 一个系统卷 + 配对的数据卷 + 槽状态。ProLoader/StBoot 在启动时枚举所有卷组，呈现选择界面（类似 macOS Option 启动管理器），而不是只认一个固定分区。
+
+### 13.2 卷组元数据 `volume.conf`
+
+放在每个**系统卷**的 `/etc/properos/volume.conf`（或 ESP 的 `/slots/<slot>/volume.conf`，二选一，建议系统卷内，避免 ESP 容量压力）：
+
+```ini
+volume_uuid=<UUID>
+role=system                 # system | data | recovery
+pair_data_uuid=<UUID>       # 配对数据卷
+esp_uuid=<UUID>             # 该卷组使用的 ESP
+slot=a                      # 当前槽（若系统卷内按槽分目录）
+kernel=/boot/Image
+initrd=/boot/initramfs.img
+bootloader=/EFI/properos/stboot.efi
+version=25.0.0
+arch=arm64
+schema=3
+```
+
+数据卷的 `/etc/properos/volume.conf`：
+
+```ini
+volume_uuid=<UUID>
+role=data
+pair_system_uuid=<UUID>
+schema=3
+```
+
+### 13.3 ProLoader 扫描逻辑
+
+```text
+enumerate_volumes():
+  遍历 /sys/class/block，收集所有 PARTNAME=properos-system 的分区
+  对每个候选：
+    mount ro → 读取 /etc/properos/volume.conf
+    role=system → 加入候选列表
+    role=data → 记录配对关系，不加入启动菜单
+  若 volume.conf 缺失 → 按旧行为（PARTNAME 单卷）兜底
+  返回候选数组（含卷组 UUID、配对数据卷、槽状态路径）
+```
+
+### 13.4 启动菜单
+
+- **默认卷组**：ESP 上 `/proloader/bootorder.conf` 记录 `default_volume=<UUID>`；`bootctl set-default <uuid>` 写入。
+- **超时**：默认 5 s 后启动默认卷组；用户按键（`console_interactive()` 判断）进入菜单。
+- **菜单项**：每个 `role=system` 卷组一项，显示 `version / arch / volume_uuid 短码`；`role=recovery` 单独分组。
+- **实现位置**：initramfs 版 ProLoader 做文本菜单（改动最小）；若要做 UEFI 图形菜单，需另一个 UEFI 阶段 ProLoader，职责划分见 §13.5。
+
+### 13.5 两级 ProLoader 职责划分（需决策）
+
+| 阶段 | 职责 | 现状 |
+|---|---|---|
+| **UEFI ProLoader**（若有） | 扫描 ESP/卷组、显示图形菜单、chainload 选中卷的 GRUB/StBoot | README 提到 ProLoader/GRUB EFI，需确认是否存在独立 UEFI 应用 |
+| **initramfs ProLoader**（现有 `proloader.c`） | A/B 槽校验、回滚、挂载系统卷、移交 StBoot | 已实现，需扩展为"接收选中卷组"而非"自己找唯一系统卷" |
+
+若只有 initramfs ProLoader，则菜单是内核启动后的文本菜单，不是固件菜单——这与 macOS 的 boot.efi 模型不同，但功能上等价。
+
+### 13.6 与现有 `proloader.conf` 的关系
+
+- `proloader.conf` 保留为**全局配置**（`max_tries`、`verify`、`require_sig`、`esp_partuuid`）。
+- 卷组级配置移到 `volume.conf`；`data_partuuid` 从 `proloader.conf` 移到 `volume.conf`，`proloader.conf` 里的旧字段作为兼容回退。
+
+---
+
+## 14. 卷组元数据与系统/数据卷区分（v2.1 新增）
+
+### 14.1 区分机制汇总
+
+| 层面 | 系统卷 | 数据卷 | 依据 |
+|---|---|---|---|
+| PARTNAME | `properos-system` | `properos-data` | 现有 `resolve_system()` / `resolve_data()` |
+| `volume.conf` | `role=system` | `role=data` | 新增，显式声明 |
+| GPT 类型 GUID | 可选自定义 | 可选自定义 | 辅助校验，防误标 |
+| 卷组绑定 | `pair_data_uuid` | `pair_system_uuid` | 新增，持久化配对 |
+
+### 14.2 ProLoader/StBoot 的 role 过滤
+
+- **ProLoader**：只把 `role=system` / `role=recovery` 的卷放进启动菜单；`role=data` 仅记录配对关系，不引导。
+- **StBoot**：`resolve_data()` 优先用 `PROPEROS_DATA`（由 ProLoader 从选中卷组的 `pair_data_uuid` 解析），其次 `PARTNAME=properos-data`，最后 `/dev/disk/by-label/properos-data`；**删除 `/dev/vda3` 兜底**（已在 M8 处置）。
+- **bootctl**：`bootctl list` 输出 role；`bootctl set-default` 只接受 `role=system`；`bootctl bless <volume>` 校验 role 后写入 `bootorder.conf`。
+
+### 14.3 数据卷不可引导的硬约束
+
+- `role=data` 卷即使含有 `Image`/`initramfs.img`，ProLoader 也不将其列入启动菜单（防止误操作把数据卷当系统卷启动）。
+- 安装器在格式化前必须通过 `bootctl` 查询目标卷 role，拒绝格式化 `role=system` 时误删配对数据卷（见 §15）。
+
+---
+
+## 15. 安全重装与数据抹除流程（v2.1 新增）
+
+### 15.1 重装系统（保留数据卷）
+
+```text
+1. 安装器调用 bootctl list → 列出 role=system 候选
+2. 用户选中目标系统卷 → bootctl 返回其 pair_data_uuid
+3. 安装器标记配对数据卷为"保留"，禁止格式化
+4. 格式化目标系统卷 → 写入新系统文件 + 新 volume.conf
+   （保留 volume_uuid、pair_data_uuid、schema）
+5. 更新 ESP 上的 StBoot/GRUB（如需），不触碰数据卷
+6. 重启 → ProLoader 扫描到新系统卷 → StBoot 用原数据卷 UUID 挂载
+```
+
+### 15.2 抹除用户数据（保留系统）
+
+```text
+1. 用户选择"抹除数据" → 安装器列出 role=data 卷
+2. 确认后格式化数据卷 → 重建文件系统
+3. 写入新的空 volume.conf（保留 volume_uuid、pair_system_uuid、schema）
+4. 系统卷与引导链不动 → 重启后系统正常启动，数据卷为空
+```
+
+### 15.3 安装器强制校验（防误格式化）
+
+- 格式化前必须读取目标卷 `volume.conf` 并确认 `role`：
+  - `role=system` → 允许格式化，但必须保留 `pair_data_uuid` 指向的数据卷。
+  - `role=data` → 只在用户明确选择"抹除数据"时格式化。
+  - `volume.conf` 缺失或 role 未知 → **拒绝自动操作**，要求用户手动确认。
+- 安装器不得自己解析分区号猜 role，必须走 `bootctl` 查询接口。
+
+### 15.4 抹除时的元数据清理
+
+- 数据卷 `volume.conf` 里若含敏感信息（卷名、用户信息），抹除时重置为空标记（保留 UUID 与配对关系）。
+- 系统卷 `volume.conf` 在重装时保留 `volume_uuid` 与 `pair_data_uuid`，避免配对关系丢失。
+
+### 15.5 与 A/B 槽、schema 的交互
+
+- 重装只影响目标系统卷的槽（默认 A 槽）；B 槽按现有 `bootctl sync` 流程重新填充（修 H9）。
+- `/data/schema` 在重装时若高于新系统支持版本，ProLoader 走 `properos.safe=1` 安全模式（§5），不直接回滚。
+- 抹除数据卷后 `schema` 重置为当前版本，避免旧系统误判。
+
+---
+
+## 16. 实施阶段与验收用例补充（v2.1）
+
+### 16.1 新增阶段
+
+| 阶段 | 内容 | 工期 | 验收 |
+|---|---|---|---|
+| **M5 多卷组** | ① `volume.conf` 格式与读写；② `enumerate_volumes()`；③ 文本启动菜单 + `bootorder.conf`；④ `bootctl list/set-default/bless` | 1.5 周 | QEMU 构造两个卷组，菜单可选、默认卷生效、`role=data` 不出现在菜单 |
+| **M6 安全重装** | ① 安装器走 `bootctl` 查询 role；② 重装保留配对数据卷；③ 抹除数据重置标记；④ 强制 role 校验 | 1 周 | 重装后数据卷内容完好；抹除后系统正常启动；role 缺失时安装器拒绝格式化 |
+
+### 16.2 新增验收用例
+
+| 用例 | 断言 |
+|---|---|
+| 两个系统卷 + 各自数据卷 | ProLoader 菜单列出两个系统卷；选任一卷启动后 StBoot 挂载其配对数据卷 |
+| `role=data` 卷含 Image | 不出现在启动菜单；`bootctl list` 标为 data |
+| 重装系统卷 A | 配对数据卷内容不变；`volume.conf` 的 `pair_data_uuid` 保留 |
+| 抹除数据卷 | 系统卷与引导链不变；重启正常；数据卷为空且 `volume.conf` 保留配对 |
+| 安装器遇到 `volume.conf` 缺失 | 拒绝自动格式化，要求手动确认 |
+| `bootctl set-default` 指向 `role=data` | 拒绝并报错 |
+| 删除 `/dev/vda3` 兜底后多盘环境 | 数据卷仍按 PARTNAME/by-label 正确识别（M8 回归） |
+
+---
+
+> **v2.1 结论**：原 v2.0 的 29 个缺陷处置不变；新增的第 13–16 节把"多卷组 + 分区感知启动 + 系统/数据区分 + 安全重装/抹除"落到 `volume.conf`、`enumerate_volumes()`、`bootorder.conf`、`bootctl` 扩展和安装器 role 校验上。核心约束是：**role 显式声明、安装器强制走 bootctl 查询、数据卷永不进启动菜单、重装保留配对关系**。这样 macOS 式分区启动与安全重装/抹除可以共用同一套元数据，且不破坏原有 A/B 槽与校验信任链。
