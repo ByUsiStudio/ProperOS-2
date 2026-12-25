@@ -156,6 +156,27 @@ report_vtconsole() {
 # 反复刷黑屏、且连报错都看不到要好。
 FAIL_COUNT_FILE="/run/properos/session-failures"
 FAIL_LIMIT="${PROPEROS_SESSION_FAIL_LIMIT:-3}"
+SESSION_LAUNCHED=0
+
+# 会话失败后的迟到进程看门狗（issue #3）：
+# startplasma-wayland 可能在清理后的数秒内再 fork 出新的 KWin（KCrash 重启、
+# systemd 模式的延迟拉起），而它已经不在 --tree 扫描到的进程树里，会抢走
+# DRM master 把下一次会话再次弄黑。
+# 退出本单元前留 60 秒窗口反复检查：期间只要又出现会话进程就再收一次尸。
+# 必须在本进程退出前跑完——systemd 一旦重启新会话，就不能再按名字误杀新 KWin。
+late_session_janitor() {
+    jn=0
+    while [ "$jn" -lt 12 ]; do
+        sleep 5
+        jn=$((jn + 1))
+        if launcher_alive || kwin_alive || plasmashell_alive; then
+            echo "properos-session: 看门狗发现迟到的会话进程，再清一次（${jn}/12）" >&2
+            cleanup_session
+            wait_kwin_gone
+            bind_vtconsole 1
+        fi
+    done
+}
 
 session_fail() {
     echo "properos-session: $1" >&2
@@ -172,6 +193,12 @@ session_fail() {
         echo "properos-session: 提示：KWin 只剩 OpenGL 后端，宿主不开 GL 就无法合成。" >&2
         echo "properos-session: 提示：QEMU 用 -device virtio-gpu-gl-pci -display gtk,gl=on" >&2
         echo "properos-session: 提示：crosvm 用 --gpu（需要宿主有 virtgpu 3D 支持）" >&2
+    fi
+
+    # 只有真的拉起过 Plasma 才需要等迟到进程；没有 DRM 设备/启动器缺失的
+    # 瞬时失败立即进入计数与重试，不白等 60 秒。
+    if [ "${SESSION_LAUNCHED:-0}" = "1" ]; then
+        late_session_janitor
     fi
 
     n=$(cat "$FAIL_COUNT_FILE" 2>/dev/null || echo 0)
@@ -449,8 +476,10 @@ report_vtconsole
 bind_vtconsole 0
 
 if [ -x /usr/bin/startplasmamobile ]; then
+    SESSION_LAUNCHED=1
     /usr/bin/startplasmamobile &
 elif [ -x /usr/bin/startplasma-wayland ]; then
+    SESSION_LAUNCHED=1
     /usr/bin/startplasma-wayland &
 else
     session_fail "系统里没有 startplasmamobile / startplasma-wayland"
@@ -511,5 +540,7 @@ while launcher_alive || kwin_alive || plasmashell_alive; do
 done
 
 echo "properos-session: 会话进程已退出，交给 systemd 重启" >&2
+cleanup_session
+wait_kwin_gone
 bind_vtconsole 1
 exit 1

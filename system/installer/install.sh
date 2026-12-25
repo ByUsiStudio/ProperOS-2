@@ -31,6 +31,16 @@ AUTO=0
 FORCE=0
 TTY_UI=0
 PROGRESS=0
+MODE=install
+TARGET_VOLUME=""
+TARGET_DATA=""
+ERASE_ALL=0
+ALLOW_UNKNOWN_ROLE=0
+VOLUME_SCHEMA=3
+DATA_SCHEMA=2
+REINSTALL_VOL_UUID=""
+REINSTALL_PAIR_DATA=""
+REINSTALL_SCHEMA=""
 [ -t 0 ] && [ -t 1 ] && TTY_UI=1
 
 export DEBIAN_FRONTEND=noninteractive
@@ -162,6 +172,159 @@ require_tools() {
     for t in parted mkfs.ext4 mkfs.fat tar blkid lsblk findmnt mountpoint sgdisk wipefs partprobe; do
         command -v "$t" >/dev/null || die "Required tool missing: $t"
     done
+}
+
+# ---------------- 卷组查询与元数据（v2.1 §13–§15） ----------------
+# 安装器不按分区号猜 role：一律通过 properos-bootctl 查询 volume.conf。
+BOOTCTL_BIN=""
+bootctl_bin() {
+    if [ -n "$BOOTCTL_BIN" ] && [ -x "$BOOTCTL_BIN" ]; then printf '%s\n' "$BOOTCTL_BIN"; return 0; fi
+    local b=""
+    if command -v properos-bootctl >/dev/null 2>&1; then
+        b=$(command -v properos-bootctl)
+    elif [ -x /usr/sbin/properos-bootctl ]; then
+        b=/usr/sbin/properos-bootctl
+    elif [ -x "${LIVE_ROOT%/}/usr/sbin/properos-bootctl" ]; then
+        b="${LIVE_ROOT%/}/usr/sbin/properos-bootctl"
+    fi
+    [ -n "$b" ] || return 1
+    BOOTCTL_BIN="$b"
+    printf '%s\n' "$b"
+}
+
+volume_info() {
+    local bc
+    bc=$(bootctl_bin) || return 1
+    "$bc" info "$1" 2>/dev/null || return 1
+}
+
+volume_role() {
+    local bc
+    bc=$(bootctl_bin) || return 1
+    "$bc" role "$1" 2>/dev/null || return 1
+}
+
+volume_field() {
+    # usage: volume_field <selector> <key>
+    local info
+    info=$(volume_info "$1") || return 1
+    printf '%s\n' "$info" | sed -n "s/^$2=//p" | head -1
+}
+
+require_volume_role() {
+    local sel="$1" want="$2" role="" info=""
+    info=$(volume_info "$sel" 2>/dev/null || true)
+    if [ -z "$info" ]; then
+        die "无法通过 bootctl 读取卷 $sel 的卷元数据；拒绝自动格式化（可能不是 ProperOS 卷）"
+    fi
+    role=$(printf '%s\n' "$info" | sed -n 's/^role=//p' | head -1)
+    if [ "$role" = "unknown" ] || [ -z "$role" ]; then
+        if [ "$ALLOW_UNKNOWN_ROLE" = "1" ]; then
+            c_warn "卷 $sel 缺少 volume.conf / role 未知，已由用户显式确认继续"
+            return 0
+        fi
+        die "卷 $sel 缺少 volume.conf 或 role 未知；拒绝自动操作，需要手动确认（--allow-unknown-role 或交互向导）"
+    fi
+    if [ "$role" != "$want" ]; then
+        die "卷 $sel 的 role=$role，与期望的 role=$want 不符；拒绝自动操作"
+    fi
+}
+
+valid_uuid() {
+    printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+}
+
+dev_by_partuuid() {
+    local pu="$1" d=""
+    [ -n "$pu" ] || return 1
+    if [ -e "/dev/disk/by-partuuid/$pu" ]; then
+        readlink -f "/dev/disk/by-partuuid/$pu"
+        return 0
+    fi
+    d=$(blkid -t "PARTUUID=$pu" -o device 2>/dev/null | head -1 || true)
+    [ -n "$d" ] && { printf '%s\n' "$d"; return 0; }
+    d=$(lsblk -nrpo NAME,PARTUUID 2>/dev/null | awk -v u="$pu" 'tolower($2)==tolower(u){print $1; exit}')
+    [ -n "$d" ] && { printf '%s\n' "$d"; return 0; }
+    return 1
+}
+
+find_esp_device() {
+    local esp_uuid="${1:-}" c d=""
+    if [ -n "$esp_uuid" ]; then
+        for d in "/dev/disk/by-partuuid/$esp_uuid" "/dev/disk/by-uuid/$esp_uuid"; do
+            [ -e "$d" ] && { readlink -f "$d"; return 0; }
+        done
+        d=$(blkid -t "PARTUUID=$esp_uuid" -o device 2>/dev/null | head -1 || true)
+        [ -n "$d" ] && { printf '%s\n' "$d"; return 0; }
+    fi
+    for c in /dev/disk/by-partlabel/properos-esp /dev/disk/by-label/PROPEROS; do
+        [ -e "$c" ] && { readlink -f "$c"; return 0; }
+    done
+    return 1
+}
+
+write_system_volume_conf() {
+    local root="$1" vol_uuid="$2" pair_data="$3" schema="$4" esp_uuid="$5" slot="${6:-a}"
+    local kernel="/slots/$slot/Image" initrd="/slots/$slot/initramfs.img"
+    local bootloader="/EFI/BOOT/BOOTAA64.EFI"
+    [ "$ARCH" = "amd64" ] && bootloader="/EFI/BOOT/BOOTX64.EFI"
+    mkdir -p "$root/etc/properos"
+    cat > "$root/etc/properos/volume.conf" <<EOF
+# ProperOS 25.0.0 volume group metadata (system volume)
+volume_uuid=$vol_uuid
+role=system
+pair_data_uuid=$pair_data
+esp_uuid=$esp_uuid
+slot=$slot
+kernel=$kernel
+initrd=$initrd
+bootloader=$bootloader
+version=$VERSION
+arch=$ARCH
+schema=$schema
+EOF
+    chmod 0644 "$root/etc/properos/volume.conf" 2>/dev/null || true
+}
+
+write_data_volume_conf() {
+    local root="$1" vol_uuid="$2" pair_system="$3" schema="$4"
+    mkdir -p "$root/etc/properos"
+    cat > "$root/etc/properos/volume.conf" <<EOF
+# ProperOS 25.0.0 volume group metadata (data volume)
+volume_uuid=$vol_uuid
+role=data
+pair_system_uuid=$pair_system
+schema=$schema
+EOF
+    chmod 0644 "$root/etc/properos/volume.conf" 2>/dev/null || true
+}
+
+write_volume_slotstate() {
+    local uuid="$1" dir file
+    [ -n "$uuid" ] || return 0
+    dir="$ESP_MNT/proloader/volumes/$uuid"
+    file="$dir/slotstate"
+    mkdir -p "$dir"
+    cat > "$file" <<EOF
+volume_uuid=$uuid
+active=a
+pending_slot=a
+pending_epoch=0
+a_tries=0
+b_tries=0
+a_good=1
+b_good=1
+rescue_count=0
+last_slot=a
+EOF
+    # 兼容旧 ProLoader：同一份状态再写一份旧的全局 slotstate
+    cp -f "$file" "$ESP_MNT/proloader/slotstate"
+}
+
+write_bootorder() {
+    local uuid="$1"
+    mkdir -p "$ESP_MNT/proloader"
+    printf 'default_volume=%s\n' "$uuid" > "$ESP_MNT/proloader/bootorder.conf"
 }
 
 list_disks() {
@@ -482,33 +645,64 @@ setup_boot_files() {
         cp -f /usr/lib/properos/boot/*.EFI "$MNT/usr/lib/properos/boot/" 2>/dev/null || true
     fi
 
-    local sys_partuuid data_partuuid
+    local sys_partuuid data_partuuid sys_uuid data_uuid esp_uuid
     sys_partuuid=$(blkid -s PARTUUID -o value "$SYSTEM")
     data_partuuid=$(blkid -s PARTUUID -o value "$DATA")
+    sys_uuid=$(blkid -s UUID -o value "$SYSTEM")
+    data_uuid=$(blkid -s UUID -o value "$DATA")
+    esp_uuid=$(blkid -s PARTUUID -o value "$ESP")
 
-    cat > "$ESP_MNT/proloader/proloader.conf" <<EOF
+    local sys_vol_uuid pair_data schema
+    sys_vol_uuid="$sys_uuid"
+    pair_data="$data_partuuid"
+    schema="$VOLUME_SCHEMA"
+    if [ "$MODE" = "reinstall" ]; then
+        # 重装：保留原卷组 UUID / 配对数据卷 / schema（§15.1、§15.4）
+        [ -n "$REINSTALL_VOL_UUID" ] && sys_vol_uuid="$REINSTALL_VOL_UUID"
+        [ -n "$REINSTALL_PAIR_DATA" ] && pair_data="$REINSTALL_PAIR_DATA"
+        [ -n "$REINSTALL_SCHEMA" ] && schema="$REINSTALL_SCHEMA"
+    fi
+
+    # 卷组级配置已移到 volume.conf；proloader.conf 只保留全局项（§13.6）。
+    # 重装时保留已有全局配置（max_tries / require_sig 等用户设定）。
+    if [ "$MODE" != "reinstall" ] || [ ! -f "$ESP_MNT/proloader/proloader.conf" ]; then
+        cat > "$ESP_MNT/proloader/proloader.conf" <<EOF
 # ProLoader configuration - ProperOS 25.0.0 Mobile
 slots=a,b
 default_slot=a
 max_tries=3
 verify=1
 require_sig=$require_sig
+menu_timeout=5
 splash_message=ProperOS 25.0.0 Mobile - ByUsi Studio
-system_partuuid=$sys_partuuid
-data_partuuid=$data_partuuid
 EOF
+    fi
 
-    cat > "$ESP_MNT/proloader/slotstate" <<EOF
-active=a
-pending_slot=a
-pending_epoch=0
-a_tries=0
-b_tries=0
-a_good=1
-b_good=1
-rescue_count=0
-last_slot=a
-EOF
+    # 卷组元数据：系统卷与数据卷各一份（§13.2 / §15）
+    write_system_volume_conf "$MNT" "$sys_vol_uuid" "$pair_data" "$schema" "$esp_uuid" "a"
+    if [ "$MODE" != "reinstall" ] || [ ! -f "$MNT/data/etc/properos/volume.conf" ]; then
+        write_data_volume_conf "$MNT/data" "$data_uuid" "$sys_vol_uuid" "$schema"
+        printf 'data_schema=%s\n' "$DATA_SCHEMA" > "$MNT/data/schema"
+        chmod 0644 "$MNT/data/schema" 2>/dev/null || true
+    else
+        # 重装保留数据卷既有元数据；只有系统卷 UUID 变化时才修正配对字段
+        local dconf d_pair d_uuid d_schema
+        dconf="$MNT/data/etc/properos/volume.conf"
+        d_pair=$(sed -n 's/^pair_system_uuid=//p' "$dconf" | head -1)
+        if [ -n "$d_pair" ] && [ "$d_pair" != "$sys_vol_uuid" ]; then
+            d_uuid=$(sed -n 's/^volume_uuid=//p' "$dconf" | head -1)
+            d_schema=$(sed -n 's/^schema=//p' "$dconf" | head -1)
+            [ -n "$d_uuid" ] || d_uuid="$data_uuid"
+            [ -n "$d_schema" ] || d_schema="$schema"
+            write_data_volume_conf "$MNT/data" "$d_uuid" "$sys_vol_uuid" "$d_schema"
+        fi
+    fi
+
+    write_volume_slotstate "$sys_vol_uuid"
+
+    if [ "$MODE" = "install" ] || [ ! -f "$ESP_MNT/proloader/bootorder.conf" ]; then
+        write_bootorder "$sys_vol_uuid"
+    fi
 }
 
 write_grub_cfg() {
@@ -653,11 +847,181 @@ cleanup_target() {
     [ "$failed" -eq 0 ] || die "目标分区仍有挂载点无法卸载，拒绝报告安装成功"
 }
 
+# ---------------- 多卷组操作（v2.1 §15） ----------------
+
+# 整盘新装前检查：磁盘上已有 ProperOS 卷组时，不能悄悄连配对数据卷一起抹掉。
+disk_existing_volumes() {
+    local disk="$1" part info role found=0
+    while IFS= read -r part; do
+        [ -n "$part" ] || continue
+        info=$(volume_info "$part" 2>/dev/null || true)
+        [ -n "$info" ] || continue
+        role=$(printf '%s\n' "$info" | sed -n 's/^role=//p' | head -1)
+        c_warn "Disk $disk: $part is an existing ProperOS volume (role=${role:-unknown})"
+        found=1
+    done < <(lsblk -nrpo NAME,TYPE "$disk" 2>/dev/null | awk '$2=="part"{print $1}')
+    [ "$found" = "1" ]
+}
+
+preflight_disk_volumes() {
+    local disk="$1"
+    disk_existing_volumes "$disk" || return 0
+    [ "$ERASE_ALL" = "1" ] && return 0
+    if [ "$TTY_UI" = 1 ] && [ "$AUTO" -ne 1 ] && command -v whiptail >/dev/null; then
+        ui_yesno "Existing ProperOS volumes" \
+            "Disk $disk already contains ProperOS volume groups.\n\nA fresh install erases ALL of them, including the paired data volume.\nTo preserve data use 'Reinstall system (keep data)' or 'Erase data volume' from the main menu.\n\nErase the whole disk anyway?" \
+            20 76 || die "Installation cancelled: existing volumes preserved"
+        ERASE_ALL=1
+        return 0
+    fi
+    die "Disk $disk contains existing ProperOS volume groups. Refusing whole-disk install: use --reinstall <system-volume> to preserve the paired data volume, --erase-data <data-volume> to erase data only, or --erase-all to explicitly erase the whole disk."
+}
+
+do_reinstall_system() {
+    [ "$(id -u)" -eq 0 ] || die "Installer must run as root"
+    require_tools
+    bootctl_bin >/dev/null || die "properos-bootctl not found; cannot validate volume role"
+    [ -n "$TARGET_VOLUME" ] || die "--reinstall requires a target system volume (uuid or device)"
+
+    require_volume_role "$TARGET_VOLUME" system
+    local info sys_dev vol_uuid pair_data schema esp_uuid
+    info=$(volume_info "$TARGET_VOLUME") || die "Cannot query volume $TARGET_VOLUME"
+    sys_dev=$(printf '%s\n' "$info" | sed -n 's/^device=//p' | head -1)
+    vol_uuid=$(printf '%s\n' "$info" | sed -n 's/^volume_uuid=//p' | head -1)
+    pair_data=$(printf '%s\n' "$info" | sed -n 's/^pair_data_uuid=//p' | head -1)
+    schema=$(printf '%s\n' "$info" | sed -n 's/^schema=//p' | head -1)
+    esp_uuid=$(printf '%s\n' "$info" | sed -n 's/^esp_uuid=//p' | head -1)
+    [ -b "$sys_dev" ] || die "System volume device not found: ${sys_dev:-?}"
+    [ -n "$pair_data" ] || die "System volume $sys_dev has no pair_data_uuid; refusing reinstall without a known data volume"
+
+    local data_dev
+    data_dev=$(dev_by_partuuid "$pair_data") || die "Paired data volume (PARTUUID $pair_data) not found"
+    require_volume_role "$data_dev" data
+    [ "$data_dev" != "$sys_dev" ] || die "Paired data volume resolves to the system device"
+
+    local esp_dev
+    esp_dev=$(find_esp_device "$esp_uuid") || die "ESP device for volume $vol_uuid not found"
+    if [ -n "$(lsblk -nlo MOUNTPOINT "$sys_dev" 2>/dev/null | tr -d '[:space:]')" ]; then
+        die "System volume $sys_dev is mounted"
+    fi
+    if [ -n "$(lsblk -nlo MOUNTPOINT "$data_dev" 2>/dev/null | tr -d '[:space:]')" ]; then
+        die "Data volume $data_dev is mounted"
+    fi
+
+    SYSTEM="$sys_dev"; DATA="$data_dev"; ESP="$esp_dev"
+    REINSTALL_VOL_UUID=""
+    [ -n "$vol_uuid" ] && valid_uuid "$vol_uuid" && REINSTALL_VOL_UUID="$vol_uuid"
+    REINSTALL_PAIR_DATA="$pair_data"
+    REINSTALL_SCHEMA="${schema:-$VOLUME_SCHEMA}"
+    MODE=reinstall
+
+    : >"$LOG"
+    gauge_open
+    gauge 15 "正在格式化系统卷（保留数据卷 $data_dev）"
+    if [ -n "$REINSTALL_VOL_UUID" ]; then
+        mkfs.ext4 -q -L properos-system -F -U "$REINSTALL_VOL_UUID" "$SYSTEM" \
+            || die "mkfs.ext4 failed on $SYSTEM"
+    else
+        c_warn "旧系统卷没有合法 UUID，系统卷将使用新的 volume UUID"
+        mkfs.ext4 -q -L properos-system -F "$SYSTEM" || die "mkfs.ext4 failed on $SYSTEM"
+    fi
+    mkdir -p "$MNT"
+
+    gauge 25 "正在挂载目标系统卷与保留的数据卷"
+    mount_target
+
+    gauge 35 "正在复制系统文件"
+    copy_system
+
+    gauge 65 "正在配置系统（账户与身份由保留的数据卷提供）"
+    setup_identity
+    setup_fstab
+    setup_services
+
+    gauge 78 "正在更新引导与卷组元数据"
+    setup_boot_files
+    write_grub_cfg
+    install_bootloader || c_warn "Boot loader reported warnings (see $LOG)"
+
+    gauge 92 "正在完成收尾工作"
+    mkdir -p "$MNT/data/apps" "$MNT/data/.trash"
+    sync
+    cleanup_target
+
+    gauge 100 "系统卷重装完成（数据卷已保留）"
+    gauge_close
+    c_ok "ProperOS $VERSION reinstalled on $SYSTEM (data volume $DATA preserved)"
+    log "reinstall complete: system=$SYSTEM data=$DATA volume_uuid=$vol_uuid"
+}
+
+do_erase_data() {
+    [ "$(id -u)" -eq 0 ] || die "Installer must run as root"
+    require_tools
+    bootctl_bin >/dev/null || die "properos-bootctl not found; cannot validate volume role"
+    [ -n "$TARGET_DATA" ] || die "--erase-data requires a target data volume (uuid or device)"
+
+    require_volume_role "$TARGET_DATA" data
+    local info data_dev vol_uuid pair_system schema
+    info=$(volume_info "$TARGET_DATA") || die "Cannot query volume $TARGET_DATA"
+    data_dev=$(printf '%s\n' "$info" | sed -n 's/^device=//p' | head -1)
+    vol_uuid=$(printf '%s\n' "$info" | sed -n 's/^volume_uuid=//p' | head -1)
+    pair_system=$(printf '%s\n' "$info" | sed -n 's/^pair_system_uuid=//p' | head -1)
+    schema=$(printf '%s\n' "$info" | sed -n 's/^schema=//p' | head -1)
+    [ -b "$data_dev" ] || die "Data volume device not found: ${data_dev:-?}"
+    [ -n "$pair_system" ] || die "Data volume $data_dev has no pair_system_uuid; refusing automatic erase"
+
+    # pair_system_uuid 必须指向一个现有的 system 卷；数据卷不能是系统卷
+    local sys_info sys_role
+    sys_info=$(volume_info "$pair_system" 2>/dev/null || true)
+    if [ -n "$sys_info" ]; then
+        sys_role=$(printf '%s\n' "$sys_info" | sed -n 's/^role=//p' | head -1)
+        [ "$sys_role" = "system" ] || die "pair_system_uuid=$pair_system is role=$sys_role, not system"
+    else
+        c_warn "Paired system volume $pair_system not found; keeping pairing metadata as-is"
+    fi
+
+    if [ -n "$(lsblk -nlo MOUNTPOINT "$data_dev" 2>/dev/null | tr -d '[:space:]')" ]; then
+        die "Data volume $data_dev is mounted"
+    fi
+
+    MODE=erase-data
+    : >"$LOG"
+    gauge_open
+    gauge 20 "正在格式化数据卷 $data_dev"
+    if valid_uuid "$vol_uuid"; then
+        mkfs.ext4 -q -L properos-data -F -U "$vol_uuid" "$data_dev" || die "mkfs.ext4 failed on $data_dev"
+    else
+        mkfs.ext4 -q -L properos-data -F "$data_dev" || die "mkfs.ext4 failed on $data_dev"
+    fi
+
+    gauge 60 "正在写入空数据卷元数据"
+    local tmp="/run/properos-erase-mnt"
+    mkdir -p "$tmp"
+    mount "$data_dev" "$tmp" || die "Cannot mount formatted data volume"
+    local keep_uuid="$vol_uuid"
+    [ -n "$keep_uuid" ] || keep_uuid=$(blkid -s UUID -o value "$data_dev")
+    write_data_volume_conf "$tmp" "$keep_uuid" "$pair_system" "${schema:-$VOLUME_SCHEMA}"
+    printf 'data_schema=%s\n' "$DATA_SCHEMA" > "$tmp/schema"
+    chmod 0644 "$tmp/schema"
+    mkdir -p "$tmp/apps" "$tmp/home" "$tmp/.trash"
+    : > "$tmp/.first-boot"
+    sync
+    umount "$tmp" || die "Cannot unmount data volume after erase"
+
+    gauge 90 "正在同步磁盘"
+    sync
+    gauge 100 "数据卷已抹除（系统卷与引导链未改动）"
+    gauge_close
+    c_ok "Data volume $data_dev erased; system volume and boot chain untouched"
+    log "erase-data complete: data=$data_dev volume_uuid=$keep_uuid"
+}
+
 # ---------------- 安装 ----------------
 
 do_install() {
     [ "$(id -u)" -eq 0 ] || die "Installer must run as root"
     require_tools
+    bootctl_bin >/dev/null || die "properos-bootctl not found; cannot query volume roles (needed to protect paired data volumes)"
     [ -n "$DISK" ] || die "No target disk"
     [ -b "$DISK" ] || die "Not a block device: $DISK"
     # 普通账户是强制项：无人值守也必须提供
@@ -676,6 +1040,9 @@ do_install() {
     case "$rootsrc" in
         "$DISK"|"$DISK"*) die "Refusing to install onto the running root device: $DISK" ;;
     esac
+    # v2.1 §15.3：整盘新装会连配对数据卷一起抹掉；发现已有 ProperOS 卷组时
+    # 必须改用 --reinstall（保留数据）或显式 --erase-all 确认。
+    preflight_disk_volumes "$DISK"
 
     if [ "$FORCE" -ne 1 ] && [ "$AUTO" -ne 1 ] && [ "$PROGRESS" -ne 1 ]; then
         ui_yesno "Confirm" "All data on $DISK will be destroyed.\n\nContinue?" || exit 1
@@ -730,6 +1097,68 @@ wizard() {
     command -v whiptail >/dev/null || die "whiptail not installed"
 
     ui_msg "Welcome" "Welcome to the ProperOS $VERSION Mobile installer.\n\nThis installer copies the live system to internal storage, sets up the boot loader and configures the root account.\n\nDeveloped by Bei A Ni, ByUsi Studio." 16 74
+
+    # v2.1：卷组感知的操作入口（保留数据重装 / 仅抹数据 / 整盘新装）
+    local action
+    action=$(whiptail --backtitle "$BACKTITLE" --title "ProperOS installer" \
+        --menu "Choose an action:" 20 78 12 \
+        "install" "Fresh install (erase the selected disk)" \
+        "reinstall" "Reinstall a system volume (keep its paired data volume)" \
+        "erase-data" "Erase a data volume (keep system volume and boot chain)" \
+        3>&1 1>&2 2>&3) || exit 1
+    case "$action" in
+        reinstall)
+            local bc line role vol dev ver arch rmenu=()
+            bc=$(bootctl_bin) || die "properos-bootctl not found"
+            while IFS= read -r line; do
+                role=$(printf '%s\n' "$line" | sed -n 's/.*role=\([^ ]*\).*/\1/p')
+                [ "$role" = "system" ] || continue
+                vol=$(printf '%s\n' "$line" | sed -n 's/.*volume_uuid=\([^ ]*\).*/\1/p')
+                dev=$(printf '%s\n' "$line" | sed -n 's/.*device=\([^ ]*\).*/\1/p')
+                ver=$(printf '%s\n' "$line" | sed -n 's/.*version=\([^ ]*\).*/\1/p')
+                arch=$(printf '%s\n' "$line" | sed -n 's/.*arch=\([^ ]*\).*/\1/p')
+                rmenu+=("$vol" "$dev  $ver $arch")
+            done < <("$bc" list 2>/dev/null || true)
+            [ ${#rmenu[@]} -gt 0 ] || die "No role=system volume with volume.conf found"
+            TARGET_VOLUME=$(whiptail --backtitle "$BACKTITLE" --title "Reinstall system volume" \
+                --menu "Select the system volume to reinstall.\nIts paired data volume will be preserved." \
+                20 78 12 "${rmenu[@]}" 3>&1 1>&2 2>&3) || exit 1
+            MODE=reinstall
+            do_reinstall_system
+            ui_msg "Finished" "System volume reinstalled successfully.\nThe paired data volume was preserved." 12 70
+            sync
+            if [ "$TTY_UI" = 1 ]; then
+                ui_yesno "Reboot" "Reboot now?" 10 60 && reboot -f
+            fi
+            return 0 ;;
+        erase-data)
+            local bc line role vol dev rmenu=()
+            bc=$(bootctl_bin) || die "properos-bootctl not found"
+            while IFS= read -r line; do
+                role=$(printf '%s\n' "$line" | sed -n 's/.*role=\([^ ]*\).*/\1/p')
+                [ "$role" = "data" ] || continue
+                vol=$(printf '%s\n' "$line" | sed -n 's/.*volume_uuid=\([^ ]*\).*/\1/p')
+                dev=$(printf '%s\n' "$line" | sed -n 's/.*device=\([^ ]*\).*/\1/p')
+                rmenu+=("$vol" "$dev  data volume")
+            done < <("$bc" list 2>/dev/null || true)
+            [ ${#rmenu[@]} -gt 0 ] || die "No role=data volume with volume.conf found"
+            TARGET_DATA=$(whiptail --backtitle "$BACKTITLE" --title "Erase data volume" \
+                --menu "Select the data volume to ERASE.\nThe system volume and boot chain are not changed." \
+                20 78 12 "${rmenu[@]}" 3>&1 1>&2 2>&3) || exit 1
+            local erase_dev
+            erase_dev=$(volume_field "$TARGET_DATA" device 2>/dev/null || true)
+            ui_yesno "Erase data volume" \
+                "All data on $erase_dev will be erased.\n\nThe system volume and boot chain will NOT be changed.\nThis cannot be undone. Continue?" \
+                16 74 || exit 1
+            MODE=erase-data
+            do_erase_data
+            ui_msg "Finished" "Data volume erased successfully.\nThe system volume and boot chain are untouched." 12 70
+            sync
+            if [ "$TTY_UI" = 1 ]; then
+                ui_yesno "Reboot" "Reboot now?" 10 60 && reboot -f
+            fi
+            return 0 ;;
+    esac
 
     local menu=() i=0 dev desc
     while IFS='|' read -r dev desc; do
@@ -819,6 +1248,14 @@ while [ $# -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --auto) AUTO=1; shift ;;
         --progress) PROGRESS=1; TTY_UI=0; shift ;;
+        --reinstall)
+            [ $# -ge 2 ] || die "--reinstall requires a system volume (uuid or device)"
+            MODE=reinstall; TARGET_VOLUME="$2"; AUTO=1; shift 2 ;;
+        --erase-data)
+            [ $# -ge 2 ] || die "--erase-data requires a data volume (uuid or device)"
+            MODE=erase-data; TARGET_DATA="$2"; AUTO=1; shift 2 ;;
+        --erase-all) ERASE_ALL=1; shift ;;
+        --allow-unknown-role) ALLOW_UNKNOWN_ROLE=1; shift ;;
         --version) echo "ProperOS installer $VERSION"; exit 0 ;;
         --help)
             cat <<EOF
@@ -833,13 +1270,21 @@ usage: properos-install [options]
   --yes                skip confirmation
   --force              skip the confirmation dialog even in auto mode
   --progress           emit "##P percent|message" lines on stdout for the GUI
+  --reinstall <vol>    reinstall a role=system volume, preserving its paired data volume
+  --erase-data <vol>   erase a role=data volume, keeping system volume and boot chain
+  --erase-all          allow whole-disk install to erase existing ProperOS volume groups
+  --allow-unknown-role allow operating on a volume with missing/unknown role (manual confirmation)
 EOF
             exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
 done
 
-if [ "$PROGRESS" = 1 ]; then
+if [ "$MODE" = "reinstall" ]; then
+    do_reinstall_system
+elif [ "$MODE" = "erase-data" ]; then
+    do_erase_data
+elif [ "$PROGRESS" = 1 ]; then
     [ -n "$DISK" ] || die "GUI 模式必须提供 --disk"
     do_install
     printf '##D done\n' >&3 2>/dev/null || true

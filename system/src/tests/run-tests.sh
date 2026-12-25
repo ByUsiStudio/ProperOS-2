@@ -23,12 +23,15 @@ build_run() {
 }
 
 build_run sha256  "$ROOT/common/sha256.c"
+build_run volume  "$ROOT/common/volume.c" "$ROOT/common/util.c"
 
 # 会话脚本回归（纯 shell，不需要编译器）：pkill 截断坑、扫描输出判定、
 # 安装器空密码 root 三件套。见 issue #3。
 if command -v sh >/dev/null 2>&1; then
     echo "== session-script"
     bash "$HERE/test-session-script.sh"
+    echo "== volume-contract"
+    bash "$HERE/test-volume-contract.sh"
 fi
 
 echo "All tests passed."
