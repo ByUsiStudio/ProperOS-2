@@ -7,7 +7,38 @@ ProperOS 的版本变更记录。
 
 ## [未发布]
 
-对应 issue #3（25.0.0v5 虚拟 GPU：Plasma 点不亮扫描输出、会话回落不彻底）。
+对应 issue #3（25.0.0v5 虚拟 GPU：Plasma 点不亮扫描输出、会话回落不彻底）
+与 design-proposal/proloader-and-stboot.md v2.1（§13–§16 多卷组与分区感知启动）。
+
+### 新增
+
+- 多卷组启动（v2.1 §13–§14）：系统卷与数据卷各带一份
+  `/etc/properos/volume.conf`（`volume_uuid` `role` `pair_data_uuid` /
+  `pair_system_uuid` `esp_uuid` `slot` `kernel` `initrd` `bootloader`
+  `version` `arch` `schema`）。ProLoader 扫描 `PARTNAME=properos-system` /
+  `properos-data` / `properos-recovery` 分区，只把 `role=system` / `recovery`
+  放进文本启动菜单（`version / arch / volume_uuid 短码`，恢复卷单独成组，
+  `menu_timeout` 默认 5 秒）；`role=data` 只参与配对，永不引导。
+- `ESP:/proloader/bootorder.conf` 的 `default_volume=<volume_uuid>` 决定默认卷；
+  `properos-bootctl list` / `info <卷>` / `role <卷>` / `set-default <卷>` /
+  `bless <卷>` 提供查询与选择接口，`set-default` 与 `bless` 只接受 `role=system`。
+- 槽状态按卷隔离到 `ESP:/proloader/volumes/<volume_uuid>/slotstate`；旧版全局
+  `proloader/slotstate` 在单卷首次升级时自动迁移，无 volume.conf 的设备继续走旧单卷路径。
+- 数据卷配对：ProLoader 优先用系统卷的 `pair_data_uuid`（数据卷 PARTUUID）解析，
+  其次用数据卷的 `pair_system_uuid` 反查，并通过 `PROPEROS_DATA` 交给 StBoot；
+  `pair_data_uuid` 指向 system/recovery 卷时拒绝挂载。`/data/.pending-confirm` 带上
+  `volume_uuid`，StBoot 下次启动补写到对应卷的 slotstate。
+- 安装器卷组感知（v2.1 §15）：新装写入系统/数据卷 `volume.conf`、按卷 slotstate
+  与 `bootorder.conf`；新增 `--reinstall <system卷>`（只格式化系统卷，保留配对
+  数据卷及其 `volume_uuid` / `pair_data_uuid` / `schema`）、`--erase-data <data卷>`
+  （只抹数据卷并重建空卷，保留 `volume_uuid` / `pair_system_uuid` / `schema`，
+  重置 `/data/schema`）、`--erase-all` 与 `--allow-unknown-role` 显式确认开关。
+  整盘新装若发现磁盘已有 ProperOS 卷组默认拒绝，必须显式确认或改用保留数据流程。
+- 共享 `common/volume.c`：`volume_scan()`、`volume_read_conf()`、
+  `volume_resolve_data()`、`volume_state_relpath()` 等；ProLoader / StBoot /
+  bootctl / 安装器共用同一套角色过滤与配对规则。
+- 新增 `system/src/tests/test_volume.c` 与 `test-volume-contract.sh`，覆盖
+  volume.conf 解析、角色/配对过滤、按卷状态路径、跨组件契约与安装器安全流程。
 
 ### 变更
 
@@ -29,6 +60,8 @@ ProperOS 的版本变更记录。
 - 会话失败改为「进程真退出 + 迟到进程再收一次尸」：`session_fail` 清理后
   等 KWin 真正退出再退出本单元，并留 60 秒看门狗，处理
   `startplasma-wayland` 在前几秒 fork 出来的新 KWin 抢 DRM master 的问题。
+  看门狗（`late_session_janitor`，12 × 5 秒）在退出本单元前跑完，只在真的
+  拉起过 Plasma 时启用，避免误杀 systemd 重启后的新会话。
 - `drm_is_on()` 不再只看 connector `dpms`，也不再按 plane 名字找 `primary`：
   virtio-gpu 这类驱动用 `drm_universal_plane_init(..., NULL)` 建平面，内核把
   它命名成 `plane-31`，按名字判永远「无法判定」，于是被当成亮着，黑屏永不
@@ -52,6 +85,9 @@ ProperOS 的版本变更记录。
   写进 `/etc/securetty`（`pam_securetty` 正是限制空密码在哪些终端可用）。
   原来 `passwd -d` 的失败被 `|| true` 吞掉，串口上 `root` + 空密码一直是
   `Login incorrect`。
+- StBoot 不再把带 volume.conf 的 `/data/etc` 误当成旧版 `/etc` 种子迁进
+  overlay upper（否则数据卷的 `role=data` 会覆盖系统卷元数据）；旧种子迁移后
+  也会移除混入的 `properos/volume.conf`。
 
 ### 测试
 
@@ -59,6 +95,10 @@ ProperOS 的版本变更记录。
   残留守卫、扫描输出判定（primary 点亮 / 只有 cursor / CRTC 未激活 /
   plane 无名字 / 无 state）、`--cleanup` 缺 prokmg 兜底、安装器空密码三件套；
   已挂进 `make test`。
+- 修复 `test-session-script.sh` 在 `set -o pipefail` 下 `sed | grep -q` 提前
+  退出触发 SIGPIPE 的偶发失败；改为先生成去注释临时文件再断言。
+- 新增多卷组单元/契约测试并挂进 `make test`（`volume`、`volume-contract`），
+  新增 60 秒迟到进程看门狗断言。
 
 ## [25.0.0v3] - 2026-12-06
 

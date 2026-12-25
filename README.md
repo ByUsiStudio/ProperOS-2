@@ -112,6 +112,11 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
   的登录/用户信息/OAuth API（[**https://docs.cdifit.com**](https://docs.cdifit.com) 仅为文档站）。
 - **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
   不再使用 JSON UI；11 个系统应用均已提供原生版本，构建时默认覆盖 JSON UI。
+- **多卷组启动**：系统卷与数据卷在 `/etc/properos/volume.conf` 声明
+  `role` 与配对关系，ProLoader 按 ESP 的 `proloader/bootorder.conf` 选择默认卷，
+  多卷时显示可交互文本启动菜单；`properos-bootctl list / info / role / set-default / bless`
+  管理卷组。安装器支持保留数据卷重装系统卷（`--reinstall`）与只抹数据卷
+  （`--erase-data`），详见 `system/docs/03-构建安装与使用.md`。
 
 完整说明与验证记录见 [**system/docs/13-ProLoader解锁与云端账户.md**](/system/docs/13-ProLoader解锁与云端账户.md)。
 
