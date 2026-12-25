@@ -54,11 +54,11 @@ all: $(TARGETS)
 $(BIN):
 	mkdir -p $@
 
-$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) common/ed25519.c $(COMMON) $(BOOT_PUBKEY_DEP) | $(BIN)
+$(BIN)/proloader: proloader/proloader.c $(UNLOCK_RECORD) common/ed25519.c common/volume.c $(COMMON) $(BOOT_PUBKEY_DEP) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $(filter %.c,$^) $(LDFLAGS)
 
-$(BIN)/stboot: stboot/stboot.c $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
+$(BIN)/stboot: stboot/stboot.c common/volume.c $(COMMON) | $(BIN)
+	$(CC) $(CFLAGS) $(INCS) -o $@ $(filter %.c,$^) $(LDFLAGS)
 
 $(BIN)/properd: properd/properd.c $(COMMON) | $(BIN)
 	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
@@ -78,8 +78,8 @@ $(BIN)/obj/proto.o: prosd/proto.c prosd/prosd.h | $(BIN)
 $(BIN)/libpro.a: $(LIBPRO_OBJ)
 	$(AR) rcs $@ $^
 
-$(BIN)/properos-bootctl: bootctl/bootctl.c common/ed25519.c $(COMMON) | $(BIN)
-	$(CC) $(CFLAGS) $(INCS) -o $@ $^ $(LDFLAGS)
+$(BIN)/properos-bootctl: bootctl/bootctl.c common/ed25519.c common/volume.c $(COMMON) | $(BIN)
+	$(CC) $(CFLAGS) $(INCS) -o $@ $(filter %.c,$^) $(LDFLAGS)
 
 $(BIN)/sudo-gate: sudo-gate/sudo_gate.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
