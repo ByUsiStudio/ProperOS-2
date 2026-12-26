@@ -3,16 +3,21 @@
  * 开发者：ByUsi Studio · 北啊呢
  */
 #define _GNU_SOURCE
+#include <strings.h>
 #include "../common/properos.h"
 #include "../common/sha256.h"
 #include "../common/ed25519.h"
+#include "../common/volume.h"
 #include <sys/statvfs.h>
 
 #define ESP "/boot/efi"
-#define STATE ESP "/proloader/slotstate"
+#define STATE_LEGACY ESP "/proloader/slotstate"
 #define CONF  ESP "/proloader/proloader.conf"
+#define BOOTORDER ESP "/proloader/bootorder.conf"
 /* 维护机把私钥放这里后，repair 才能重签；设备出厂镜像里不带该文件 */
 #define SIGN_KEY "/etc/properos/boot-signing.key"
+
+static char g_state_path[PATH_MAX_LEN];
 
 static int hex_to_bytes(const char *hex, uint8_t *out, size_t outlen)
 {
@@ -43,6 +48,57 @@ static void usage(void)
     printf("  rollback            roll back to the other slot\n");
     printf("  sync                copy the active slot to the other slot (fill B)\n");
     printf("  repair              rebuild SHA256SUMS and reset slot state\n");
+    printf("  list                list volume groups with role / uuid / device / default\n");
+    printf("  info <volume>       print one volume's metadata (uuid, PARTUUID or device)\n");
+    printf("  role <volume>       print one volume's role (system|data|recovery)\n");
+    printf("  set-default <vol>   set the default boot volume (role=system only)\n");
+    printf("  bless <volume>      validate role and bless volume as default boot volume\n");
+}
+
+/* 当前运行系统的卷组 UUID：优先引导链写入的 /run 标记（不受 overlay 遮蔽），
+ * 其次启动环境，最后才是 /etc/properos/volume.conf。 */
+static int self_volume_uuid(char *out, size_t cap)
+{
+    out[0] = '\0';
+    char *s = read_file("/run/properos/volume_uuid", NULL);
+    if (s) {
+        char *t = trim(s);
+        int ok = volume_uuid_ok(t);
+        if (ok) snprintf(out, cap, "%s", t);
+        free(s);
+        if (ok) return 0;
+    }
+    const char *env = getenv("PROPEROS_VOLUME");
+    if (volume_uuid_ok(env)) { snprintf(out, cap, "%s", env); return 0; }
+    kvlist_t vc;
+    if (kv_load(&vc, "/etc/properos/volume.conf") == 0) {
+        const char *u = kv_get(&vc, "volume_uuid", "");
+        int ok = volume_uuid_ok(u);
+        if (ok) snprintf(out, cap, "%s", u);
+        kv_free(&vc);
+        if (ok) return 0;
+    }
+    return -1;
+}
+
+static void resolve_state_path(void)
+{
+    if (g_state_path[0]) return;
+    char uuid[72];
+    if (self_volume_uuid(uuid, sizeof(uuid)) == 0)
+        volume_state_path(ESP, uuid, g_state_path, sizeof(g_state_path));
+    else
+        snprintf(g_state_path, sizeof(g_state_path), "%s", STATE_LEGACY);
+}
+
+static int state_write(kvlist_t *st)
+{
+    resolve_state_path();
+    char dir[PATH_MAX_LEN];
+    snprintf(dir, sizeof(dir), "%s", g_state_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; mkdir_p(dir, 0755); }
+    return kv_save(st, g_state_path);
 }
 
 static int ensure_esp(void)
@@ -75,7 +131,14 @@ static int slot_name_ok(const char *s)
 static int load(kvlist_t *st, kvlist_t *cfg)
 {
     if (ensure_esp() < 0) { err("cannot mount ESP at %s", ESP); return -1; }
-    if (kv_load(st, STATE) < 0) {
+    resolve_state_path();
+    int loaded = kv_load(st, g_state_path);
+    if (loaded < 0 && strcmp(g_state_path, STATE_LEGACY) != 0 &&
+        file_exists(STATE_LEGACY)) {
+        /* 单卷从 v2.0 升级到 v2.1 时按卷状态文件还没出现：继承旧全局状态 */
+        loaded = kv_load(st, STATE_LEGACY);
+    }
+    if (loaded < 0) {
         memset(st, 0, sizeof(*st));
         kv_set(st, "active", "a");
         kv_set(st, "a_tries", "0");
@@ -94,6 +157,12 @@ static int cmd_status(void)
 
     const char *active = kv_get(&st, "active", "a");
     printf("ProperOS %s - ProLoader slot state\n\n", PROPEROS_VERSION);
+    {
+        char vuuid[72] = "";
+        self_volume_uuid(vuuid, sizeof(vuuid));
+        printf("  volume      : %s\n", vuuid[0] ? vuuid : "(legacy)");
+        printf("  state file  : %s\n", g_state_path);
+    }
     printf("  active slot : %s\n", active);
     printf("  pending     : %s (epoch %s)\n",
            kv_get(&st, "pending_slot", "-"), kv_get(&st, "pending_epoch", "-"));
@@ -136,7 +205,7 @@ static int cmd_set(const char *slot)
     char key[8];
     snprintf(key, sizeof(key), "%s_tries", slot);
     kv_set(&st, key, "0");
-    int rc = kv_save(&st, STATE);
+    int rc = state_write(&st);
     printf(rc == 0 ? "active slot switched to %s\n" : "write failed\n", slot);
     kv_free(&st); kv_free(&cfg);
     return rc == 0 ? 0 : 1;
@@ -173,7 +242,7 @@ static int cmd_confirm(void)
     /* ESP 可能暂时不可写：重试 3 次，仍失败就留给下次引导由 StBoot 补写 */
     int rc = -1;
     for (int i = 0; i < 3; i++) {
-        rc = kv_save(&st, STATE);
+        rc = state_write(&st);
         if (rc == 0) break;
         if (i < 2) {
             warn("failed to write slot state (attempt %d/3), retrying", i + 1);
@@ -182,8 +251,11 @@ static int cmd_confirm(void)
     }
 
     if (rc != 0) {
-        char buf[128];
-        int n = snprintf(buf, sizeof(buf), "slot=%s\nepoch=%s\n", slot, epoch);
+        char vuuid[72] = "";
+        self_volume_uuid(vuuid, sizeof(vuuid));
+        char buf[256];
+        int n = snprintf(buf, sizeof(buf), "slot=%s\nepoch=%s\nvolume_uuid=%s\n",
+                         slot, epoch, vuuid);
         mkdir_p("/data", 0755);
         if (write_file_atomic("/data/.pending-confirm", buf, (size_t)n) == 0) {
             warn("slot state not updated; queued /data/.pending-confirm for next boot");
@@ -212,7 +284,7 @@ static int cmd_rollback(void)
         return 1;
     }
     kv_set(&st, "active", other);
-    int rc = kv_save(&st, STATE);
+    int rc = state_write(&st);
     printf(rc == 0 ? "rolled back to slot %s\n" : "write failed\n", other);
     kv_free(&st); kv_free(&cfg);
     return rc == 0 ? 0 : 1;
@@ -305,7 +377,7 @@ static int cmd_sync(void)
          * 还要再失败 max_tries 次才会回滚。 */
         snprintf(key, sizeof(key), "%s_good", other);
         kv_set(&st, key, "0");
-        kv_save(&st, STATE);
+        state_write(&st);
         err("sync incomplete (%d ok, %d failed): slot %s left good=0", ok, fail, other);
         kv_free(&st); kv_free(&cfg);
         return 1;
@@ -319,7 +391,7 @@ static int cmd_sync(void)
     char epoch[32];
     snprintf(epoch, sizeof(epoch), "%ld", (long)time(NULL));
     kv_set(&st, "synced_epoch", epoch);
-    int rc = kv_save(&st, STATE);
+    int rc = state_write(&st);
     printf("\nslot %s is now bootable (%d file(s))\n", other, ok);
     if (rc != 0) err("failed to update slot state");
     kv_free(&st); kv_free(&cfg);
@@ -407,11 +479,128 @@ static int cmd_repair(void)
     snprintf(key, sizeof(key), "%s_confirmed_epoch", active); kv_set(&st, key, epoch);
     kv_set(&st, "pending_slot", active);
     kv_set(&st, "rescue_count", "0");
-    int rc = kv_save(&st, STATE);
+    int rc = state_write(&st);
     if (rc == 0) printf("slot %s repaired\n", active);
     else         err("SHA256SUMS rebuilt, but slot state write failed");
     kv_free(&st); kv_free(&cfg);
     return rc == 0 ? 0 : 1;
+}
+
+/* ---------------- 多卷组（v2.1 §13–§15） ---------------- */
+static int cmd_list(void)
+{
+    volume_t vols[VOLUME_MAX];
+    int n = volume_scan(vols, VOLUME_MAX);
+
+    char def[72] = "";
+    kvlist_t bo;
+    if (ensure_esp() == 0 && kv_load(&bo, BOOTORDER) == 0) {
+        snprintf(def, sizeof(def), "%s", kv_get(&bo, "default_volume", ""));
+        kv_free(&bo);
+    }
+
+    for (int i = 0; i < n; i++) {
+        const volume_t *v = &vols[i];
+        const char *role = (v->has_conf && volume_role_valid(v->role)) ? v->role : "unknown";
+        printf("role=%s volume_uuid=%s device=%s version=%s arch=%s "
+               "pair_data_uuid=%s pair_system_uuid=%s schema=%s has_conf=%d default=%d\n",
+               role,
+               v->volume_uuid[0] ? v->volume_uuid : "-",
+               v->device,
+               v->version[0] ? v->version : "-",
+               v->arch[0] ? v->arch : "-",
+               v->pair_data_uuid[0] ? v->pair_data_uuid : "-",
+               v->pair_system_uuid[0] ? v->pair_system_uuid : "-",
+               v->schema[0] ? v->schema : "-",
+               v->has_conf,
+               (def[0] && v->volume_uuid[0] &&
+                !strcasecmp(def, v->volume_uuid)) ? 1 : 0);
+    }
+    if (n == 0) fprintf(stderr, "no ProperOS volumes found\n");
+    return 0;
+}
+
+static void print_volume_fields(const volume_t *v)
+{
+    printf("device=%s\n", v->device);
+    printf("partname=%s\n", v->partname);
+    printf("partuuid=%s\n", v->partuuid);
+    printf("role=%s\n", (v->has_conf && volume_role_valid(v->role)) ? v->role : "unknown");
+    printf("volume_uuid=%s\n", v->volume_uuid);
+    printf("pair_data_uuid=%s\n", v->pair_data_uuid);
+    printf("pair_system_uuid=%s\n", v->pair_system_uuid);
+    printf("version=%s\n", v->version);
+    printf("arch=%s\n", v->arch);
+    printf("slot=%s\n", v->slot);
+    printf("kernel=%s\n", v->kernel);
+    printf("initrd=%s\n", v->initrd);
+    printf("bootloader=%s\n", v->bootloader);
+    printf("schema=%s\n", v->schema);
+    printf("has_conf=%d\n", v->has_conf);
+}
+
+static int cmd_info(const char *sel)
+{
+    volume_t vols[VOLUME_MAX];
+    int n = volume_scan(vols, VOLUME_MAX);
+    int i = volume_find_selector(vols, n, sel);
+    if (i < 0) { err("volume not found: %s", sel); return 1; }
+    print_volume_fields(&vols[i]);
+    return 0;
+}
+
+static int cmd_role(const char *sel)
+{
+    volume_t vols[VOLUME_MAX];
+    int n = volume_scan(vols, VOLUME_MAX);
+    int i = volume_find_selector(vols, n, sel);
+    if (i < 0) return 1;
+    if (!vols[i].has_conf || !volume_role_valid(vols[i].role)) return 1;
+    printf("%s\n", vols[i].role);
+    return 0;
+}
+
+static int write_bootorder(const char *uuid)
+{
+    if (ensure_esp() < 0) return -1;
+    mkdir_p(ESP "/proloader", 0755);
+    kvlist_t bo;
+    memset(&bo, 0, sizeof(bo));
+    kv_load(&bo, BOOTORDER);          /* 文件不存在是新装场景，不是错误 */
+    kv_set(&bo, "default_volume", uuid);
+    int rc = kv_save(&bo, BOOTORDER);
+    kv_free(&bo);
+    if (rc == 0) sync();
+    return rc;
+}
+
+static int cmd_set_default(const char *sel, int bless)
+{
+    volume_t vols[VOLUME_MAX];
+    int n = volume_scan(vols, VOLUME_MAX);
+    int i = volume_find_selector(vols, n, sel);
+    if (i < 0) { err("volume not found: %s", sel); return 1; }
+    const volume_t *v = &vols[i];
+
+    /* §14.2 / §15.3：数据卷永不进启动菜单，也绝不能被设为默认/被 bless */
+    if (!v->has_conf || strcmp(v->role, "system")) {
+        err("refusing to %s volume %s: role=%s (only role=system is allowed)",
+            bless ? "bless" : "set-default",
+            v->volume_uuid[0] ? v->volume_uuid : v->device,
+            v->has_conf ? v->role : "unknown (no volume.conf)");
+        return 1;
+    }
+    if (!volume_uuid_ok(v->volume_uuid)) {
+        err("volume %s has no valid volume_uuid", v->device);
+        return 1;
+    }
+    if (write_bootorder(v->volume_uuid) < 0) {
+        err("cannot write %s: %s", BOOTORDER, strerror(errno));
+        return 1;
+    }
+    if (bless) printf("blessed volume %s (%s)\n", v->volume_uuid, v->device);
+    else       printf("default volume set to %s (%s)\n", v->volume_uuid, v->device);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -425,6 +614,12 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "rollback")) return cmd_rollback();
     if (!strcmp(argv[1], "sync")) return cmd_sync();
     if (!strcmp(argv[1], "repair")) return cmd_repair();
+    if (!strcmp(argv[1], "list")) return cmd_list();
+    if (!strcmp(argv[1], "info") && argc >= 3) return cmd_info(argv[2]);
+    if (!strcmp(argv[1], "role") && argc >= 3) return cmd_role(argv[2]);
+    if (!strcmp(argv[1], "set-default") && argc >= 3)
+        return cmd_set_default(argv[2], 0);
+    if (!strcmp(argv[1], "bless") && argc >= 3) return cmd_set_default(argv[2], 1);
     if (!strcmp(argv[1], "--version")) {
         printf("properos-bootctl %s (%s)\n", PROPEROS_VERSION, PROPEROS_VENDOR);
         return 0;

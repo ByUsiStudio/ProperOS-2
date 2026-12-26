@@ -10,22 +10,33 @@
  * 开发者：ByUsi Studio · 北啊呢
  */
 #define _GNU_SOURCE
+#include <strings.h>
 #include "../common/properos.h"
 #include "../common/sha256.h"
 #include "../common/unlock_record.h"
 #include "../common/ed25519.h"
+#include "../common/volume.h"
 #include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/statvfs.h>
+#include <sys/select.h>
+#include <termios.h>
 
 #define ESP_MNT      "/esp"
 #define SYSROOT      "/sysroot"
 #define STBOOT_PATH  "/usr/lib/properos/stboot"
 #define CONF_PATH    ESP_MNT "/proloader/proloader.conf"
-#define STATE_PATH   ESP_MNT "/proloader/slotstate"
+#define STATE_PATH_LEGACY ESP_MNT "/proloader/slotstate"
+#define BOOTORDER_PATH    ESP_MNT "/proloader/bootorder.conf"
 
 static kvlist_t g_cfg, g_state;
 static char g_cmdline[4096];
+static char g_state_path[PATH_MAX_LEN];
+static char g_volume_uuid[72];
+static char g_volume_dev[64];
+static int  g_selected_volume = -1;
+static volume_t g_volumes[VOLUME_MAX];
+static int  g_volume_count;
 
 static void banner(void)
 {
@@ -403,19 +414,189 @@ static int load_config(void)
         kv_set(&g_cfg, "max_tries", "3");
         kv_set(&g_cfg, "verify", "1");
     }
-    if (kv_load(&g_state, STATE_PATH) < 0) {
+    return 0;
+}
+
+/* ---------------- 多卷组与启动菜单（v2.1 §13–§14） ----------------
+ * 每个卷组 = 系统卷 + 配对数据卷 + 自己的槽状态。
+ * 只有 role=system / recovery 的卷能进启动菜单，role=data 永不引导。 */
+static int boot_candidates(int *out, int max)
+{
+    int n = 0;
+    /* 系统卷在前，恢复卷单独成组放在后面 */
+    for (int pass = 0; pass < 2; pass++) {
+        const char *want = pass == 0 ? "system" : "recovery";
+        for (int i = 0; i < g_volume_count && n < max; i++) {
+            volume_t *v = &g_volumes[i];
+            if (!v->has_conf || strcmp(v->role, want)) continue;
+            if (!volume_uuid_ok(v->volume_uuid)) {
+                warn("volume %s has role=%s but invalid volume_uuid, ignoring",
+                     v->device, v->role);
+                continue;
+            }
+            out[n++] = i;
+        }
+    }
+    return n;
+}
+
+/* 默认卷：bootorder.conf 的 default_volume；未设置/失效则取第一个系统卷。 */
+static int default_candidate_pos(const int *cand, int n)
+{
+    kvlist_t bo;
+    if (kv_load(&bo, BOOTORDER_PATH) == 0) {
+        const char *def = kv_get(&bo, "default_volume", "");
+        if (def && *def) {
+            for (int i = 0; i < n; i++) {
+                if (!strcasecmp(g_volumes[cand[i]].volume_uuid, def)) {
+                    kv_free(&bo);
+                    return i;
+                }
+            }
+            warn("bootorder default_volume=%s not found among bootable volumes", def);
+        }
+        kv_free(&bo);
+    }
+    for (int i = 0; i < n; i++)
+        if (!strcmp(g_volumes[cand[i]].role, "system")) return i;
+    return 0;
+}
+
+/* 读取一个菜单按键：等待 timeout_sec 后无输入则返回默认项。
+ * 返回菜单序号（0 起），-1 表示读取失败/超时。 */
+static int read_menu_key(int n, int defpos, int timeout_sec)
+{
+    int fd = open("/dev/console", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return defpos;
+
+    struct termios oldt, newt;
+    int have_t = tcgetattr(fd, &oldt) == 0;
+    if (have_t) {
+        newt = oldt;
+        newt.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        newt.c_cc[VMIN] = 0;
+        newt.c_cc[VTIME] = 0;
+        tcsetattr(fd, TCSANOW, &newt);
+    }
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv = { timeout_sec > 0 ? timeout_sec : 0, 0 };
+    int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+
+    int sel = defpos;
+    if (r > 0) {
+        char c = 0;
+        if (read(fd, &c, 1) == 1) {
+            if (c >= '1' && c <= '9') {
+                int v = c - '1';
+                if (v < n) sel = v;
+            } else if (c == '\r' || c == '\n') {
+                sel = defpos;
+            } else {
+                warn("boot menu: unsupported key %d, using default", (int)(unsigned char)c);
+            }
+        }
+    }
+
+    if (have_t) tcsetattr(fd, TCSANOW, &oldt);
+    close(fd);
+    return sel;
+}
+
+static int volume_boot_menu(const int *cand, int n, int defpos)
+{
+    int timeout = kv_get_int(&g_cfg, "menu_timeout", 5);
+    printf("\n  ------------------------------------------------------------\n");
+    printf("  ProperOS boot menu (%d 个可启动卷组)\n", n);
+    int in_recovery = 0;
+    for (int i = 0; i < n; i++) {
+        const volume_t *v = &g_volumes[cand[i]];
+        int is_rec = !strcmp(v->role, "recovery");
+        if (is_rec && !in_recovery) {
+            printf("  --- 恢复卷 ---\n");
+            in_recovery = 1;
+        }
+        char shortid[16];
+        volume_short_uuid(v->volume_uuid, shortid, sizeof(shortid));
+        printf("  %2d) [%-8s] %-8s %-8s %s  %s%s\n", i + 1, v->role,
+               v->version[0] ? v->version : "?", v->arch[0] ? v->arch : "?",
+               shortid, v->device,
+               i == defpos ? "  (默认)" : "");
+    }
+    printf("  默认项 %d；按数字键选择，Enter/%.0fs 超时启动默认卷\n",
+           defpos + 1, (double)timeout);
+    fflush(stdout);
+    int sel = read_menu_key(n, defpos, timeout);
+    if (sel < 0 || sel >= n) sel = defpos;
+    return sel;
+}
+
+/* 返回 1 表示选中了 volume.conf 卷组，0 表示走旧版单卷兜底。 */
+static int volume_choose(int interactive)
+{
+    g_selected_volume = -1;
+    g_volume_uuid[0] = '\0';
+    g_volume_dev[0] = '\0';
+    g_volume_count = volume_scan(g_volumes, VOLUME_MAX);
+    if (g_volume_count > 0)
+        info("volume scan: %d partition(s) with ProperOS volume metadata", g_volume_count);
+
+    int cand[VOLUME_MAX];
+    int cn = boot_candidates(cand, VOLUME_MAX);
+    if (cn == 0) return 0;
+
+    int def = default_candidate_pos(cand, cn);
+    int pos = def;
+    if (cn > 1 && interactive) pos = volume_boot_menu(cand, cn, def);
+
+    volume_t *v = &g_volumes[cand[pos]];
+    g_selected_volume = cand[pos];
+    snprintf(g_volume_uuid, sizeof(g_volume_uuid), "%s", v->volume_uuid);
+    snprintf(g_volume_dev, sizeof(g_volume_dev), "%s", v->device);
+    info("selected volume %s: role=%s device=%s version=%s arch=%s",
+         g_volume_uuid, v->role, v->device,
+         v->version[0] ? v->version : "?", v->arch[0] ? v->arch : "?");
+    return 1;
+}
+
+/* 槽状态按卷隔离（/proloader/volumes/<uuid>/slotstate）；没有 volume.conf 的
+ * 旧设备继续用 /proloader/slotstate。单卷首次升级时把旧状态迁移过来。 */
+static int state_load(void)
+{
+    memset(&g_state, 0, sizeof(g_state));
+    if (g_volume_uuid[0])
+        volume_state_path(ESP_MNT, g_volume_uuid, g_state_path, sizeof(g_state_path));
+    else
+        snprintf(g_state_path, sizeof(g_state_path), "%s", STATE_PATH_LEGACY);
+
+    int rc = kv_load(&g_state, g_state_path);
+    if (rc < 0 && strcmp(g_state_path, STATE_PATH_LEGACY) != 0) {
+        int bootn = 0;
+        for (int i = 0; i < g_volume_count; i++)
+            if (g_volumes[i].has_conf && volume_is_system_role(g_volumes[i].role))
+                bootn++;
+        if (bootn <= 1 && file_exists(STATE_PATH_LEGACY)) {
+            if (kv_load(&g_state, STATE_PATH_LEGACY) == 0) {
+                info("migrating legacy slotstate to %s", g_state_path);
+                rc = 0;
+            }
+        }
+    }
+    if (rc < 0) {
         memset(&g_state, 0, sizeof(g_state));
         kv_set(&g_state, "active", kv_get(&g_cfg, "default_slot", "a"));
         kv_set(&g_state, "a_tries", "0");
         kv_set(&g_state, "b_tries", "0");
         kv_set(&g_state, "a_good", "1");
         kv_set(&g_state, "b_good", "0");
-        kv_set(&g_state, "rescue_count", "0");
     }
     /* 旧版 slotstate 没有这些字段：补齐默认值，确认逻辑才不会读到 NULL */
     if (!kv_get(&g_state, "rescue_count", NULL)) kv_set(&g_state, "rescue_count", "0");
     if (!kv_get(&g_state, "pending_slot", NULL))
         kv_set(&g_state, "pending_slot", kv_get(&g_state, "active", "a"));
+    if (g_volume_uuid[0]) kv_set(&g_state, "volume_uuid", g_volume_uuid);
     return 0;
 }
 
@@ -518,7 +699,16 @@ static int state_save(void)
     }
     /* 正在 rw 窗口：先把积攒的引导日志落盘（可能更新 log=truncated） */
     bootlog_flush_locked();
-    int rc = kv_save(&g_state, STATE_PATH);
+    if (!g_state_path[0])
+        snprintf(g_state_path, sizeof(g_state_path), "%s", STATE_PATH_LEGACY);
+    char dir[PATH_MAX_LEN];
+    snprintf(dir, sizeof(dir), "%s", g_state_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdir_p(dir, 0755);
+    }
+    int rc = kv_save(&g_state, g_state_path);
     sync();
     if (esp_remount(1) < 0) warn("cannot remount ESP back to read-only");
     if (rc != 0) err("failed to write slot state: %s", strerror(errno));
@@ -673,9 +863,13 @@ static int cmd_status(int show_log)
     if (mount_ensure(esp, ESP_MNT, "vfat", MS_RDONLY, NULL) < 0) return 1;
     /* 必须先挂载 ESP 再读配置/状态，否则读到的是空默认值 */
     load_config();
+    volume_choose(0);
+    state_load();
 
     printf("ProperOS ProLoader %s\n", PROPEROS_VERSION);
     printf("  ESP            : %s\n", esp);
+    printf("  volume         : %s\n", g_volume_uuid[0] ? g_volume_uuid : "(legacy)");
+    printf("  state file     : %s\n", g_state_path);
     printf("  active slot    : %s\n", kv_get(&g_state, "active", "?"));
     printf("  pending slot   : %s (epoch %s)\n",
            kv_get(&g_state, "pending_slot", "-"), kv_get(&g_state, "pending_epoch", "-"));
@@ -690,6 +884,16 @@ static int cmd_status(int show_log)
                usable ? "usable" : "unusable", kv_get_int(&g_state, key, 0),
                kv_get(&g_state, gkey, "0"),
                usable ? "" : "  reason: ", usable ? "" : reason);
+    }
+    for (int i = 0; i < g_volume_count; i++) {
+        const volume_t *v = &g_volumes[i];
+        char shortid[16];
+        volume_short_uuid(v->volume_uuid, shortid, sizeof(shortid));
+        printf("  volume %-8s : %s  device=%s version=%s arch=%s pair_data=%s%s\n",
+               v->role, v->volume_uuid[0] ? shortid : "(none)", v->device,
+               v->version[0] ? v->version : "?", v->arch[0] ? v->arch : "?",
+               v->pair_data_uuid[0] ? v->pair_data_uuid : "-",
+               v->has_conf ? "" : "  (no volume.conf)");
     }
 
     /* 售后只要拿到 ESP 就能定位：--log 直接输出引导日志 */
@@ -760,6 +964,10 @@ static int boot_main(void)
         emergency("failed to mount ESP");
 
     load_config();
+    /* 多卷组：扫描卷元数据、按 bootorder 选默认卷，交互控制台可进菜单。
+     * 没有 volume.conf 的旧设备返回 0，后面仍按旧的 PARTNAME 单卷兜底。 */
+    volume_choose(console_interactive());
+    state_load();
 
     /* ProLoader 解锁状态：解锁后必须用红色醒目提示系统不再安全 */
     int unlocked = unlock_record_valid();
@@ -860,7 +1068,10 @@ static int boot_main(void)
     state_save();
 
     char sysdev[PATH_MAX_LEN];
-    if (resolve_system(sysdev, sizeof(sysdev)) < 0) emergency("system partition (properos-system) not found");
+    if (g_volume_dev[0])
+        snprintf(sysdev, sizeof(sysdev), "%s", g_volume_dev);
+    else if (resolve_system(sysdev, sizeof(sysdev)) < 0)
+        emergency("system partition (properos-system) not found");
     info("system partition: %s", sysdev);
 
     if (mount_ensure(sysdev, SYSROOT, "ext4", MS_RDONLY, NULL) < 0) {
@@ -880,11 +1091,25 @@ static int boot_main(void)
     setenv("PROPEROS_SYSDEV", sysdev, 1);
     setenv("PROPEROS_RO", "1", 1);
 
-    /* 数据分区来源优先级：cmdline > proloader.conf 的 data_partuuid >
-     * StBoot 自己按 PARTNAME / by-label 查找。 */
+    /* 数据分区来源优先级：cmdline > 选中卷组的 volume.conf 配对 >
+     * proloader.conf 的旧 data_partuuid > StBoot 按 PARTNAME / by-label 查找。 */
+    if (g_volume_uuid[0]) {
+        setenv("PROPEROS_VOLUME", g_volume_uuid, 1);
+        setenv("PROPEROS_VOLUME_STATE", g_state_path, 1);
+        if (g_selected_volume >= 0) {
+            char vddev[PATH_MAX_LEN];
+            if (volume_resolve_data(g_volumes, g_volume_count,
+                                    &g_volumes[g_selected_volume],
+                                    vddev, sizeof(vddev)) == 0)
+                setenv("PROPEROS_DATA", vddev, 1);
+            else
+                warn("volume %s has no usable paired data volume", g_volume_uuid);
+        }
+    }
     const char *dpu = kv_get(&g_cfg, "data_partuuid", "");
     char ddev[PATH_MAX_LEN];
-    if (dpu && *dpu && dev_by_partuuid(dpu, ddev, sizeof(ddev)) == 0)
+    if ((!getenv("PROPEROS_DATA") || !*getenv("PROPEROS_DATA")) &&
+        dpu && *dpu && dev_by_partuuid(dpu, ddev, sizeof(ddev)) == 0)
         setenv("PROPEROS_DATA", ddev, 1);
 
     /* 允许用 properos.data= 显式指定数据分区（真机多盘 / 集成测试用）；

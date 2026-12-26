@@ -10,8 +10,10 @@
  * 开发者：ByUsi Studio · 北啊呢
  */
 #define _GNU_SOURCE
+#include <strings.h>
 #include "../common/properos.h"
 #include "../common/sha256.h"
+#include "../common/volume.h"
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <linux/reboot.h>
@@ -338,6 +340,21 @@ static void bind_identity_files(void)
  *                加了 nosuid 会让它们直接失效。
  *
  * 返回 1 表示可写层已就位；0 表示没挂上，调用方按各自的旧行为兜底。 */
+/* /data/etc 只有在旧版布局里才是「整棵 /etc 的种子」。v2.1 的数据卷自己也在
+ * /etc/properos/volume.conf 放元数据（挂载后是 /data/etc/...），绝不能把它
+ * 当成旧 seeds 迁进 overlay upper——否则数据卷的 role=data 会盖住系统卷的
+ * volume.conf，运行时 bootctl 就会认错自己属于哪个卷组。 */
+static int legacy_etc_seed_ok(const char *legacy)
+{
+    static const char *const marks[] = { "passwd", "shadow", "group", "os-release" };
+    for (size_t i = 0; i < ARRAY_LEN(marks); i++) {
+        char p[PATH_MAX_LEN];
+        snprintf(p, sizeof(p), "%s/%s", legacy, marks[i]);
+        if (file_exists(p)) return 1;
+    }
+    return 0;
+}
+
 static int setup_dir_overlay(const char *name, int persistent_ok, int volatile_ok,
                              unsigned long mflags)
 {
@@ -380,10 +397,34 @@ static int setup_dir_overlay(const char *name, int persistent_ok, int volatile_o
             char legacy[PATH_MAX_LEN];
             snprintf(legacy, sizeof(legacy), "%s/%s/etc", g_root, DATA_MNT);
             if (!dir_exists(upper) && dir_exists(legacy)) {
-                if (rename(legacy, upper) == 0)
-                    info("migrated legacy /data/etc into overlay upper");
-                else
-                    warn("cannot migrate /data/etc into overlay upper: %s", strerror(errno));
+                if (!legacy_etc_seed_ok(legacy)) {
+                    dbg("ignoring %s: only volume metadata, not a legacy /etc seed", legacy);
+                } else {
+                    /* 旧布局的 /data/etc 里也可能带着数据卷自己的 volume.conf：
+                     * 先读出来，迁移后再写回数据卷根目录，保住 role=data 元数据。 */
+                    char lvc[PATH_MAX_LEN];
+                    snprintf(lvc, sizeof(lvc), "%s/properos/volume.conf", legacy);
+                    char *legacy_vc = read_file(lvc, NULL);
+                    if (rename(legacy, upper) == 0) {
+                        info("migrated legacy /data/etc into overlay upper");
+                        /* 系统卷的 volume.conf 是唯一真值，不能被混进来的数据卷元数据覆盖 */
+                        char vc[PATH_MAX_LEN];
+                        snprintf(vc, sizeof(vc), "%s/properos/volume.conf", upper);
+                        unlink(vc);
+                        if (legacy_vc && strstr(legacy_vc, "role=data")) {
+                            char dir[PATH_MAX_LEN];
+                            snprintf(dir, sizeof(dir), "%s/properos", legacy);
+                            mkdir_p(dir, 0755);
+                            if (write_file(lvc, legacy_vc, strlen(legacy_vc)) == 0)
+                                chmod(lvc, 0644);
+                            else
+                                warn("cannot restore data volume metadata %s", lvc);
+                        }
+                    } else {
+                        warn("cannot migrate /data/etc into overlay upper: %s", strerror(errno));
+                    }
+                    free(legacy_vc);
+                }
             }
         }
     }
@@ -654,6 +695,33 @@ static void write_boot_status(void)
     kv_free(&st);
 }
 
+/* overlayfs /etc 装不上时的最后兜底：把只读 /etc 绑到临时点，再用 tmpfs 覆盖并
+ * 回填（只在内存里，掉电丢失）。v2.1 起不能再用 seed_dir("etc")+bind_over("etc")：
+ * 数据卷的 /data/etc 只放 volume.conf 元数据，不是整棵 /etc，直接 bind 会得到
+ * 一个只有 volume.conf 的 /etc。 */
+static void etc_tmpfs_fallback(void)
+{
+    char seed[PATH_MAX_LEN], target[PATH_MAX_LEN], lower[PATH_MAX_LEN];
+    snprintf(seed, sizeof(seed), "%s/.etc-seed", g_root);
+    snprintf(target, sizeof(target), "%s/etc", g_root);
+    snprintf(lower, sizeof(lower), "%s/etc", g_root);
+    mkdir_p(seed, 0755);
+    if (mount(lower, seed, NULL, MS_BIND, NULL) == 0) {
+        if (mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") == 0) {
+            char *cmd = xasprintf("cp -a '%s/.' '%s/' 2>/dev/null", seed, target);
+            if (cmd) {
+                run_shell(cmd);
+                free(cmd);
+            }
+        } else {
+            warn("cannot mount tmpfs over /etc: %s", strerror(errno));
+        }
+        umount2(seed, MNT_DETACH);
+    } else {
+        warn("cannot bind /etc for tmpfs fallback: %s", strerror(errno));
+    }
+}
+
 static int switch_root(void)
 {
     if (chdir(g_root) < 0) return -1;
@@ -714,10 +782,22 @@ static void settle_pending_confirm(void)
         return;
     }
 
+    /* v2.1：槽状态按卷隔离；旧版没有 volume_uuid 的标记继续写全局 slotstate */
+    const char *vuuid = kv_get(&req, "volume_uuid", "");
     char state[PATH_MAX_LEN], key[32], epoch[32];
-    snprintf(state, sizeof(state), "%s/proloader/slotstate", mnt);
+    if (volume_uuid_ok(vuuid))
+        snprintf(state, sizeof(state), "%s/proloader/volumes/%s/slotstate", mnt, vuuid);
+    else
+        snprintf(state, sizeof(state), "%s/proloader/slotstate", mnt);
+    {
+        char dir[PATH_MAX_LEN];
+        snprintf(dir, sizeof(dir), "%s", state);
+        char *slash = strrchr(dir, '/');
+        if (slash) { *slash = '\0'; mkdir_p(dir, 0755); }
+    }
     kvlist_t st;
     if (kv_load(&st, state) == 0) {
+        if (volume_uuid_ok(vuuid)) kv_set(&st, "volume_uuid", vuuid);
         snprintf(key, sizeof(key), "%s_tries", slot);
         kv_set(&st, key, "0");
         snprintf(key, sizeof(key), "%s_good", slot);
@@ -850,7 +930,10 @@ int main(int argc, char **argv)
         if (!seed_slot_state())
             warn("cannot seed per-slot dpkg state; apt/dpkg may share cross-slot data");
 
-        if (!etc_overlay && seed_dir("etc")) bind_over("etc");
+        if (!etc_overlay) {
+            warn("overlay /etc unavailable: using volatile tmpfs /etc fallback");
+            etc_tmpfs_fallback();
+        }
         if (ok_var)  bind_over("var");
         if (ok_home) bind_over("home");
         if (ok_root) bind_over("root");
@@ -860,16 +943,8 @@ int main(int argc, char **argv)
     } else {
         /* 无数据分区：把原始 /etc /var 先绑定到临时点，再用 tmpfs 覆盖并回填，
          * 保证系统仍能启动且配置完整（仅在内存中，掉电丢失） */
-        char seed[PATH_MAX_LEN], p[PATH_MAX_LEN];
-        snprintf(seed, sizeof(seed), "%s/.etc-seed", g_root);
-        mkdir_p(seed, 0755);
-        if (mount("/sysroot/etc", seed, NULL, MS_BIND, NULL) == 0) {
-            snprintf(p, sizeof(p), "%s/etc", g_root);
-            if (mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") == 0) {
-                run_shell("cp -a /sysroot/.etc-seed/. /sysroot/etc/ 2>/dev/null");
-            }
-            umount2(seed, MNT_DETACH);
-        }
+        char p[PATH_MAX_LEN];
+        etc_tmpfs_fallback();
         snprintf(p, sizeof(p), "%s/var", g_root);
         mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
     }
@@ -886,6 +961,13 @@ int main(int argc, char **argv)
     /* 把 ProLoader 解锁状态带到运行期（/run 会随 switch_root 进入新根）：
      * sudo 门禁只信任这个由引导链写入、root 拥有的标记。 */
     mkdir_p("/run/properos", 0755);
+    /* 当前卷组 UUID 交给运行期 bootctl：它据此找到按卷隔离的 slotstate，
+     * 不依赖可能被 overlay upper 遮蔽的 /etc/properos/volume.conf。 */
+    const char *vol_env = getenv("PROPEROS_VOLUME");
+    if (volume_uuid_ok(vol_env)) {
+        if (write_file("/run/properos/volume_uuid", vol_env, strlen(vol_env)) == 0)
+            chmod("/run/properos/volume_uuid", 0644);
+    }
     if (is_unlocked) {
         if (write_file("/run/properos/unlocked", "1", 1) == 0)
             chmod("/run/properos/unlocked", 0644);
