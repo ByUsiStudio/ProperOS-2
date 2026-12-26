@@ -168,6 +168,7 @@ static int cmd_status(void)
            kv_get(&st, "pending_slot", "-"), kv_get(&st, "pending_epoch", "-"));
     printf("  last boot   : %s\n", kv_get(&st, "last_slot", "-"));
     printf("  rescue count: %s\n", kv_get(&st, "rescue_count", "0"));
+    printf("  last boot ms: %s\n", kv_get(&st, "last_boot_elapsed_ms", "-"));
     printf("  max tries   : %s\n", kv_get(&cfg, "max_tries", "3"));
     printf("\n  %-4s %-8s %-8s %-8s\n", "slot", "tries", "good", "state");
     for (const char *s = "ab"; *s; s++) {

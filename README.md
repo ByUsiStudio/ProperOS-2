@@ -13,21 +13,20 @@
 ## 一、目录结构
 ```text
 system/                       系统本体（原 properos-2.5 仓库）
-  src/                        引导（ProLoader/StBoot/bootctl）、properd、papp、ppkg、
-                              prokmg、prosd、sudo-gate（C / 汇编）
+  src/                        引导（ProLoader/StBoot/bootctl）、properd、prosd、libpro、
+                              prokmg、sudo-gate（C / 汇编）
   build/arch/arm64/           构建流水线：00-env → 10-kernel → 20-rootfs →
                               30-initramfs → 40-image → 50-iso
-  installer/                  图形安装器（installer.c）与 live 单元
+  installer/                  控制台安装器（whiptail，install.sh）与 live init/单元
   overlay/                    写入镜像的 etc/usr 定制文件（os-release、session、apt 等）
   tools/                      mok-enroll.sh（MOK 登记）、package-source.sh
   docs/                       设计与验证文档
   kernel/                     内核配置（properos_25.0.0_arm64_defconfig 等）
   site/                       官网工程（Node.js + EJS，npm start 运行）
   container/                  容器相关资源
-  dist/kernel/                内核构建产物（Image 50MB、vmlinuz 17MB、两份 config）
+  dist/kernel/                内核构建产物（Image 与 config）
 
 kernel/arm64/                 实际用于 arm64 构建的 Linux 7.3.6 源码树
-  arch/arm64/boot/Image       已编译 Image（50MB）
   .config                     arm64 实际构建配置
   （已剔除 *.o/*.a/*.cmd/*.d/*.ko/vmlinux 等编译中间物）
 
@@ -51,7 +50,7 @@ vm-test/                      QEMU 验证脚本（vmlib.py、probe-*.py、test-*
 
 ```text
 site/node_modules/            npm 依赖，执行 npm install 恢复
-dist/*.iso  dist/*.img        发行产物（ISO 769MB / IMG 7.3GB），单独交付，
+dist/*.iso  dist/*.img        发行产物，单独交付，
                               不进 Git（GitHub 单文件上限 100MB，建议放 Release）
 *.qcow2  payload*.img  *.fd   QEMU 测试用硬盘与固件变量，测试时临时创建
 cache/                       下载缓存（内核源码包已单列到 kernel/source-tarball/）
@@ -95,32 +94,34 @@ img-stage-arm64/ iso-stage-arm64/ iso-auto/ isofix/ iso/
      cd system/site && npm install && npm start        # 或 npm run export 静态导出
      ```
 
-## 四、ProLoader 安全开关与账户体系
+## 四、ProLoader 安全开关、账户与软件来源
 
-- **ProLoader 解锁**：设备上运行 `proloader unlock`，图形弹窗输入官方注册服务器
-  签发的一次性密钥，并设置 6 位数字回锁密码；解锁后开机日志以红色警告提示
-  系统可能不再安全。`proloader relock` 输入回锁密码即可恢复锁定。
+- **引导链解锁**：ESP 上的 `/proloader/unlock` 需通过本机设备码 + HMAC 校验，
+  只有校验通过才设置 `PROPEROS_UNLOCKED`，并在启动日志给出红色警告；未解锁时
+  StBoot 关闭 root 密码/控制台入口。当前 `proloader` 命令行保留 `verify` / `status`。
 - **sudo 门禁**：默认禁止提权；只有引导链确认已解锁才放行 `sudo`。
 - **强制普通账户**：安装器必须创建管理员账户，root 仅保留空密码兜底。
-- **商店签名**：只允许安装 `/etc/properos/keys/store.pub` 对应私钥签名的
-  `.ppkg` / `.papp`；未签名包一律拒绝。
+- **软件来源**：系统本体与应用统一来自 Debian trixie 的 `apt` / KDE；自研应用
+  运行时 `papp` 与包管理器 `ppkg`（`.ppkg`/`.papp`）已移除，Discover 走
+  PackageKit + apt 后端。
 - **云端后端**：`system/server/`（Python 标准库，0.0.0.0:9790）提供账户、
   ProLoader 解锁密钥、应用商店与 `/ht_admin` 管理后台；首次启动打印临时
   管理密钥并强制改密，其他路径 302 到 [**https://www.520world.top**](https://www.520world.top)。
 - **官网账户**：[**system/site/account.html**](/system/site/account.html) 对接 [**https://yunserverapi.520world.top**](https://yunserverapi.520world.top)；
   后端可通过 `CDIFIT_MODE=proxy` 对接 [**https://www.cdifit.cn**](https://www.cdifit.cn)
   的登录/用户信息/OAuth API（[**https://docs.cdifit.com**](https://docs.cdifit.com) 仅为文档站）。
-- **原生 .ppkg**：`properos-app` 支持 `runtime=native`，界面由 C/gfx 绘制，
-  不再使用 JSON UI；11 个系统应用均已提供原生版本，构建时默认覆盖 JSON UI。
 - **多卷组启动**：系统卷与数据卷在 `/etc/properos/volume.conf` 声明
   `role` 与配对关系，ProLoader 按 ESP 的 `proloader/bootorder.conf` 选择默认卷，
   多卷时显示可交互文本启动菜单；`properos-bootctl list / info / role / set-default / bless`
   管理卷组。安装器支持保留数据卷重装系统卷（`--reinstall`）与只抹数据卷
   （`--erase-data`），详见 `system/docs/03-构建安装与使用.md`。
 
-完整说明与验证记录见 [**system/docs/13-ProLoader解锁与云端账户.md**](/system/docs/13-ProLoader解锁与云端账户.md)。
+完整说明与验证记录见 [**system/docs/03-构建安装与使用.md**](/system/docs/03-构建安装与使用.md) 与
+[**system/docs/13-ProLoader解锁与云端账户.md**](/system/docs/13-ProLoader解锁与云端账户.md)。
 
 ## 五、版本
 
+当前发布标识：**25.0.0v8**（系统标识/版本仍为 `ProperOS 25.0.0`）
+
 ProperOS 25.0.0 (Two Dot Five) · arm64 · Debian trixie 基底 · Plasma Mobile 6.3.6
-Linux 7.3.6 · 引导 ProLoader / GRUB EFI · 应用格式 .ppkg
+Linux 7.3.6 · 引导 ProLoader / GRUB EFI · 包管理 apt · 应用 Debian/KDE

@@ -101,4 +101,22 @@ grep -q 'bootorder.conf' "$IMAGE" || fail "40-image.sh does not emit bootorder.c
 grep -q 'proloader/volumes/' "$IMAGE" || fail "40-image.sh does not emit per-volume slotstate"
 pass "image build emits volume.conf for system/data + bootorder + per-volume state"
 
+# ---- M4 体验与可观测性：Recovery TUI + 引导耗时 ----
+grep -q '^static void recovery_menu' "$PROLOADER" || fail "ProLoader has no recovery menu (M4)"
+for opt in 'Retry boot' 'Roll back to slot' 'Recovery shell' 'Export boot log' 'Power off'; do
+    grep -q "$opt" "$PROLOADER" || fail "recovery menu missing option: $opt"
+done
+grep -q 'recovery_menu(why, count)' "$PROLOADER" || fail "emergency() does not enter recovery menu"
+grep -q 'recovery_menu("requested by kernel cmdline"' "$PROLOADER" \
+    || fail "properos.recovery=1 does not enter recovery menu"
+grep -q 'a_tries", "0"' "$PROLOADER" || fail "recovery retry does not reset tries"
+grep -q 'last_rollback_why", "recovery_menu"' "$PROLOADER" \
+    || fail "recovery rollback does not record last_rollback_why"
+grep -q 'boot_stage(' "$PROLOADER" || fail "ProLoader has no boot stage timing"
+grep -q 'PROPEROS_BOOT_T0_MS' "$PROLOADER" || fail "ProLoader does not pass boot start time to StBoot"
+grep -q 'last_boot_elapsed_ms' "$PROLOADER" || fail "ProLoader does not record last_boot_elapsed_ms"
+grep -q 'elapsed_ms' "$STBOOT" || fail "StBoot does not write elapsed_ms into boot.status"
+grep -q 'PROPEROS_BOOT_T0_MS' "$STBOOT" || fail "StBoot does not consume boot start time"
+pass "M4 recovery menu and boot elapsed timing"
+
 echo "volume-contract tests passed."

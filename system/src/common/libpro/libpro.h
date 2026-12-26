@@ -59,7 +59,9 @@ int  pro_get_int(pro_key k, int *out);
 int  pro_set_int(pro_key k, int v);
 int  pro_get_many(uint64_t mask, int *vals);   /* vals[key] 为 -1 表示该键不可用 */
 
-/* 配置（M2 落地；当前返回 -PRO_ENOSUPPORT） */
+/* 配置（M2）：app:<id> 主体传裸键即可，libpro 自动补 app.<id>. 前缀；
+ * system/owner 主体传 system.* / ui.* / device.* 全键。
+ * 失败返回 -pro_err（如 -PRO_ENOTFOUND / -PRO_EINVAL / -PRO_EPERM）。 */
 int  pro_cfg_get_str(const char *key, char *buf, size_t n);
 int  pro_cfg_set_str(const char *key, const char *val);
 

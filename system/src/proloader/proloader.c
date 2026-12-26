@@ -37,6 +37,20 @@ static char g_volume_dev[64];
 static int  g_selected_volume = -1;
 static volume_t g_volumes[VOLUME_MAX];
 static int  g_volume_count;
+static long long g_boot_t0_ms;
+
+/* M4/L4：引导耗时以真实时间毫秒记录，写进 boot.log 与 boot.status。 */
+static long long epoch_ms_now(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void boot_stage(const char *name)
+{
+    info("boot stage: %s elapsed_ms=%lld", name, epoch_ms_now() - g_boot_t0_ms);
+}
 
 static void banner(void)
 {
@@ -462,8 +476,9 @@ static int default_candidate_pos(const int *cand, int n)
     return 0;
 }
 
-/* 读取一个菜单按键：等待 timeout_sec 后无输入则返回默认项。
- * 返回菜单序号（0 起），-1 表示读取失败/超时。 */
+/* 读取一个菜单按键：等待 timeout_sec 后无输入则返回默认项；
+ * timeout_sec < 0 表示无限等待（恢复 TUI 用）。
+ * 返回菜单序号（0 起），-1 表示读取失败/超时/无效键。 */
 static int read_menu_key(int n, int defpos, int timeout_sec)
 {
     int fd = open("/dev/console", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -482,8 +497,13 @@ static int read_menu_key(int n, int defpos, int timeout_sec)
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(fd, &rfds);
-    struct timeval tv = { timeout_sec > 0 ? timeout_sec : 0, 0 };
-    int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+    int r;
+    if (timeout_sec < 0) {
+        r = select(fd + 1, &rfds, NULL, NULL, NULL);
+    } else {
+        struct timeval tv = { timeout_sec, 0 };
+        r = select(fd + 1, &rfds, NULL, NULL, &tv);
+    }
 
     int sel = defpos;
     if (r > 0) {
@@ -786,30 +806,162 @@ static int resolve_system(char *out, size_t outlen)
 }
 
 /* 恢复入口：停在 initramfs 的 shell，不再自动重启。
- * 可用 properos.recovery=1（GRUB 恢复菜单）直接进入。 */
+ * 可用 properos.recovery=1（GRUB 恢复菜单）直接进入恢复菜单。 */
+static int recovery_mount_esp(void)
+{
+    if (mountinfo_mounted(ESP_MNT)) return 0;
+    char esp[PATH_MAX_LEN];
+    if (resolve_esp(esp, sizeof(esp)) < 0) return -1;
+    if (mount_ensure(esp, ESP_MNT, "vfat",
+                     MS_RDONLY | MS_NOSUID | MS_NODEV, "utf8") < 0)
+        return -1;
+    return 0;
+}
+
+static void recovery_flush_logs(void)
+{
+    if (mountinfo_mounted(ESP_MNT)) state_save();
+}
+
 static void recovery_shell(const char *why)
 {
     printf("\n  ------------------------------------------------------------\n");
     printf("  ProperOS %s recovery shell\n", PROPEROS_VERSION);
     if (why) printf("  reason: %s\n", why);
-    printf("  - repair storage, then exit this shell to reboot\n");
-    printf("  - ESP is not mounted; mount it manually if needed:\n");
-    printf("      mkdir -p /esp && mount -t vfat /dev/<esp> /esp\n");
+    printf("  - repair storage, then type exit to return\n");
+    printf("  - ESP (if mounted) is /esp; remount rw only when you need it\n");
     printf("  ------------------------------------------------------------\n");
     fflush(stdout);
 
     /* 进 shell 前尽力落盘：恢复现场最需要的就是这份日志 */
-    if (mountinfo_mounted(ESP_MNT) && esp_remount(0) == 0) {
-        bootlog_flush_locked();
-        sync();
-        esp_remount(1);
-    }
+    recovery_flush_logs();
 
     char *argv[] = { "/bin/sh", NULL };
     execv("/bin/sh", argv);
 
     warn("no /bin/sh in initramfs, staying in recovery");
     for (;;) pause();
+}
+
+/* 恢复菜单里的 shell 是子进程：shell 退出后回到恢复菜单，PID 1 不能直接
+ * exec 掉自己（否则用户 type exit 后内核 panic）。 */
+static void recovery_shell_child(const char *why)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        printf("\n  ------------------------------------------------------------\n");
+        printf("  ProperOS %s recovery shell\n", PROPEROS_VERSION);
+        if (why) printf("  reason: %s\n", why);
+        printf("  - repair storage, then type exit to return to recovery menu\n");
+        printf("  ------------------------------------------------------------\n");
+        fflush(stdout);
+        char *argv[] = { "/bin/sh", NULL };
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+        printf("\n  recovery shell exited (status %d)\n", st);
+        fflush(stdout);
+    }
+}
+
+static void recovery_reboot(int how)
+{
+    sync();
+    sleep(1);
+    reboot(how);
+    for (;;) pause();
+}
+
+/* M4 Recovery TUI：重试 / 回滚到另一槽 / 恢复 shell / 导出日志 / 关机。
+ * 只在交互控制台上调用；所有修改槽状态的操作都先确保 ESP 已挂载并落盘。 */
+static void recovery_menu(const char *why, int count)
+{
+    recovery_mount_esp();
+    for (;;) {
+        const char *cur = kv_get(&g_state, "active", "a");
+        if (!slot_valid(cur)) cur = "a";
+        const char *alt = slot_other(cur);
+
+        printf("\n  ------------------------------------------------------------\n");
+        printf("  ProperOS %s recovery menu\n", PROPEROS_VERSION);
+        printf("  reason: %s\n", why ? why : "unknown");
+        printf("  rescue attempt: %d\n", count);
+        printf("  1) Retry boot (reset tries/rescue_count, reboot)\n");
+        printf("  2) Roll back to slot %s and reboot\n", alt);
+        printf("  3) Recovery shell\n");
+        printf("  4) Export boot log to ESP\n");
+        printf("  5) Power off\n");
+        printf("  Press 1-5: ");
+        fflush(stdout);
+
+        int sel = read_menu_key(5, -1, -1);
+        switch (sel) {
+        case 0: {
+            /* 重试必须同时清 tries：否则「两个槽都超过 max_tries」时
+             * 只清 rescue_count 会立刻再次进入 emergency。 */
+            kv_set(&g_state, "a_tries", "0");
+            kv_set(&g_state, "b_tries", "0");
+            kv_set(&g_state, "rescue_count", "0");
+            kv_set(&g_state, "active", cur);
+            state_save();
+            printf("\n  Retrying boot...\n");
+            fflush(stdout);
+            recovery_reboot(RB_AUTOBOOT);
+            break;
+        }
+        case 1: {
+            char reason[256] = "";
+            if (slot_usable(alt, reason, sizeof(reason))) {
+                char key[32];
+                kv_set(&g_state, "active", alt);
+                kv_set(&g_state, "pending_slot", alt);
+                kv_set(&g_state, "last_slot", alt);
+                snprintf(key, sizeof(key), "%s_tries", alt);
+                kv_set(&g_state, key, "0");
+                snprintf(key, sizeof(key), "%s_good", alt);
+                kv_set(&g_state, key, "1");
+                kv_set(&g_state, "rescue_count", "0");
+                kv_set(&g_state, "last_rollback_from", cur);
+                kv_set(&g_state, "last_rollback_to", alt);
+                kv_set(&g_state, "last_rollback_why", "recovery_menu");
+                state_save();
+                printf("\n  Rolling back to slot %s and rebooting...\n", alt);
+                fflush(stdout);
+                recovery_reboot(RB_AUTOBOOT);
+            } else {
+                printf("\n  slot %s is not usable: %s\n", alt,
+                       reason[0] ? reason : "unknown");
+                fflush(stdout);
+            }
+            break;
+        }
+        case 2:
+            recovery_flush_logs();
+            recovery_shell_child(why);
+            break;
+        case 3:
+            if (state_save() == 0)
+                printf("\n  boot log exported to %s\n", BOOTLOG_PATH);
+            else
+                printf("\n  cannot export boot log: ESP is not writable\n");
+            fflush(stdout);
+            break;
+        case 4:
+            sync();
+            reboot(RB_POWER_OFF);
+            printf("\n  power off failed\n");
+            fflush(stdout);
+            break;
+        default:
+            printf("\n  invalid choice\n");
+            fflush(stdout);
+            sleep_ms(200);
+            break;
+        }
+    }
 }
 
 /* rescue 状态机（C2）：连续失败 <= 2 次快速重启；第 3 次起停住，
@@ -840,7 +992,10 @@ static void emergency(const char *why)
 
     printf("  Recovery mode: automatic reboot disabled.\n");
     fflush(stdout);
-    if (console_interactive()) recovery_shell(why);
+    if (console_interactive()) {
+        recovery_mount_esp();
+        recovery_menu(why, count);
+    }
 
     warn("no interactive console; holding in recovery (power cycle after repair)");
     for (;;) pause();
@@ -880,6 +1035,7 @@ static int cmd_status(int show_log)
     printf("  pending slot   : %s (epoch %s)\n",
            kv_get(&g_state, "pending_slot", "-"), kv_get(&g_state, "pending_epoch", "-"));
     printf("  rescue count   : %s\n", kv_get(&g_state, "rescue_count", "0"));
+    printf("  last boot ms   : %s\n", kv_get(&g_state, "last_boot_elapsed_ms", "-"));
     for (const char *s = "ab"; *s; s++) {
         char key[32], gkey[32], reason[256] = "";
         snprintf(key, sizeof(key), "%c_tries", *s);
@@ -947,33 +1103,47 @@ static int boot_main(void)
 {
     /* 先挂接日志第二输出：pseudo fs/ESP 阶段的错误也要进 boot.log */
     plog_set_line_sink(bootlog_sink);
+    g_boot_t0_ms = epoch_ms_now();
     banner();
+    boot_stage("start");
     setup_pseudo_fs();
+    boot_stage("pseudo-fs");
     read_cmdline();
     struct timeval t0;
     gettimeofday(&t0, NULL);
     info("boot start: epoch=%ld", (long)t0.tv_sec);
     info("kernel cmdline: %s", g_cmdline);
 
-    /* properos.recovery=1：GRUB 恢复菜单直接进入 initramfs 恢复 shell，
-     * 不再走完整引导（旧菜单传 init=/bin/bash 是无效的，见 M9）。 */
-    char rec[8];
-    if (cmdline_get("properos.recovery", rec, sizeof(rec)) && parse_bool(rec, 1))
-        recovery_shell("requested by kernel cmdline");
-
     char esp[PATH_MAX_LEN];
     if (wait_esp(esp, sizeof(esp)) < 0)
         emergency("ESP partition (properos-esp) not found within 30s");
     info("ESP: %s", esp);
+    boot_stage("esp-found");
     /* 校验阶段只读挂载（H7）；写 slotstate 时由 state_save() 临时切 rw */
     if (mount_ensure(esp, ESP_MNT, "vfat", MS_RDONLY | MS_NOSUID | MS_NODEV, "utf8") < 0)
         emergency("failed to mount ESP");
+    boot_stage("esp-mounted");
 
     load_config();
     /* 多卷组：扫描卷元数据、按 bootorder 选默认卷，交互控制台可进菜单。
      * 没有 volume.conf 的旧设备返回 0，后面仍按旧的 PARTNAME 单卷兜底。 */
     volume_choose(console_interactive());
     state_load();
+    boot_stage("volume-selected");
+
+    /* properos.recovery=1：GRUB 恢复菜单直接进入恢复 TUI（M4），不再走完整
+     * 引导（旧菜单传 init=/bin/bash 是无效的，见 M9）。放在挂载 ESP、加载
+     * 状态之后，恢复菜单里的重试/回滚才能读写本卷自己的 slotstate。 */
+    char rec[8];
+    if (cmdline_get("properos.recovery", rec, sizeof(rec)) && parse_bool(rec, 1)) {
+        info("recovery requested by kernel cmdline");
+        if (console_interactive()) {
+            recovery_mount_esp();
+            recovery_menu("requested by kernel cmdline",
+                          kv_get_int(&g_state, "rescue_count", 0));
+        }
+        recovery_shell("requested by kernel cmdline");
+    }
 
     /* ProLoader 解锁状态：解锁后必须用红色醒目提示系统不再安全 */
     int unlocked = unlock_record_valid();
@@ -1072,6 +1242,7 @@ static int boot_main(void)
     /* 已成功选槽并继续引导：连续救援计数归零 */
     kv_set(&g_state, "rescue_count", "0");
     state_save();
+    boot_stage("slot-state-saved");
 
     char sysdev[PATH_MAX_LEN];
     if (g_volume_dev[0])
@@ -1086,6 +1257,7 @@ static int boot_main(void)
             mount_ensure(sysdev, SYSROOT, "f2fs", MS_RDONLY, NULL) < 0)
             emergency("failed to mount system partition");
     }
+    boot_stage("system-mounted");
 
     char stboot[PATH_MAX_LEN];
     snprintf(stboot, sizeof(stboot), "%s%s", SYSROOT, STBOOT_PATH);
@@ -1124,16 +1296,22 @@ static int boot_main(void)
     if (cmdline_get("properos.data", datadev, sizeof(datadev)) && datadev[0])
         setenv("PROPEROS_DATA", datadev, 1);
 
-    /* exec 前把剩余日志落盘，再卸载 ESP（H7）：用户态需要时由 bootctl
-     * 自己挂载，避免整条引导期间 ESP 一直可写。 */
+    /* 把引导起点交给 StBoot，写 boot.status 时计算从 ProLoader 开始到
+     * switch_root 前的总耗时（M4/L4）。 */
+    char t0buf[32];
+    snprintf(t0buf, sizeof(t0buf), "%lld", g_boot_t0_ms);
+    setenv("PROPEROS_BOOT_T0_MS", t0buf, 1);
+
+    /* exec 前记录移交耗时、把剩余日志落盘，再卸载 ESP（H7）：用户态需要时
+     * 由 bootctl 自己挂载，避免整条引导期间 ESP 一直可写。 */
     if (mountinfo_mounted(ESP_MNT)) {
-        if (esp_remount(0) == 0) {
-            bootlog_flush_locked();
-            sync();
-            esp_remount(1);
-        } else {
-            warn("cannot remount ESP rw for final log flush");
-        }
+        long long elapsed = epoch_ms_now() - g_boot_t0_ms;
+        if (elapsed < 0) elapsed = 0;
+        char ebuf[32];
+        snprintf(ebuf, sizeof(ebuf), "%lld", elapsed);
+        kv_set(&g_state, "last_boot_elapsed_ms", ebuf);
+        boot_stage("handover");
+        state_save();      /* 内部 remount rw → flush boot.log → 写 slotstate → remount ro */
         if (umount2(ESP_MNT, MNT_DETACH) < 0)
             warn("cannot unmount ESP before handover: %s", strerror(errno));
     }

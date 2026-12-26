@@ -35,7 +35,7 @@ find "$STAGE/$NAME/docs" -name '*.pdf' -delete 2>/dev/null || true
     echo "Package date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     echo
     echo "Contents:"
-    echo "  src/        ProLoader / StBoot / properd / papp / ppkg / bootctl / prokmg / prosd"
+    echo "  src/        ProLoader / StBoot / bootctl / properd / prosd / libpro / prokmg / sudo-gate"
     echo "  build/      ARM64 构建脚本"
     echo "  installer/  安装脚本与 live init（whiptail 向导 + initramfs /init）"
     echo "  overlay/    系统根文件系统叠加层（systemd 单元、配置、EFI 引导器）"
@@ -52,7 +52,7 @@ find "$STAGE/$NAME/docs" -name '*.pdf' -delete 2>/dev/null || true
     echo "  bash build/arch/arm64/50-iso.sh      # 生成安装 ISO"
     echo
     echo "Install layout:"
-    echo "  /opt/properos/apps/<name>/   ppkg 应用（PKGINFO + FILES + payload/）"
+    echo "  系统分区只读 + /data overlay；/etc 与 /usr 按槽隔离，应用来自 Debian/KDE apt"
     echo "  应用运行在 KWin/Wayland 会话里，作为普通 Wayland 客户端开窗口"
 } > "$STAGE/$NAME/BUILD-INFO.txt"
 

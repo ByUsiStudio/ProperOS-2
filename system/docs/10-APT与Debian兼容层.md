@@ -1,8 +1,12 @@
 # 10 · apt 与 Debian 兼容层
 
-ProperOS 25.0.0 的软件来源是 **Debian trixie**。系统里保留了完整的 `apt` / `dpkg`，
-但所有 `.deb` 在落地前都要经过一层转换：**deb → .ppkg → 安装**。
-目的有三个：
+> **状态说明（25.0.0 定稿）**：25.x 已移除自研包管理器 `ppkg`、`deb2ppkg` 与
+> `dpkg-shim`。当前系统的 `apt` / `dpkg` 原生工作、行为与 Debian 一致，`.deb`
+> 不再转换成 `.ppkg`，`/var/lib/dpkg` 与 `/var/lib/apt/lists` 按 A/B 槽隔离在
+> `/data/slots/<slot>/`。本文余下部分是开发期兼容层设计记录，仅保留追溯。
+
+开发期方案中，ProperOS 25.0.0 的软件来源是 **Debian trixie**。当时所有 `.deb`
+在落地前都要经过一层转换：**deb → .ppkg → 安装**。目的有三个：
 
 1. **统一包视图** —— `ppkg list` 能同时看到原生包和 Debian 包，装机、审计、回滚都用同一套记录。
 2. **拦住会毁掉系统的包** —— Debian 的 `linux-image-*` / `grub-*` / `shim-signed`

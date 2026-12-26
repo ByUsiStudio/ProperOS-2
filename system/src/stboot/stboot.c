@@ -683,6 +683,13 @@ static void apply_lock_policy(int unlocked, const char *root)
     }
 }
 
+static long long epoch_ms_now(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static void write_boot_status(void)
 {
     mkdir_p("/run/properos", 0755);
@@ -694,6 +701,18 @@ static void write_boot_status(void)
     kv_set(&st, "slot", g_slot);
     kv_set(&st, "stage", "stboot");
     kv_set(&st, "version", PROPEROS_VERSION);
+    /* M4/L4：从 ProLoader 起点算到 StBoot 写状态的总耗时（毫秒）。 */
+    const char *t0 = getenv("PROPEROS_BOOT_T0_MS");
+    if (t0 && *t0) {
+        long long elapsed = epoch_ms_now() - atoll(t0);
+        if (elapsed < 0) elapsed = 0;
+        snprintf(buf, sizeof(buf), "%lld", elapsed);
+        kv_set(&st, "elapsed_ms", buf);
+    }
+    const char *vol = getenv("PROPEROS_VOLUME");
+    if (vol && *vol) kv_set(&st, "volume", vol);
+    const char *data = getenv("PROPEROS_DATA");
+    if (data && *data) kv_set(&st, "data", data);
     kv_save(&st, "/run/properos/boot.status");
     kv_free(&st);
 }

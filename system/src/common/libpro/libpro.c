@@ -27,6 +27,7 @@ static int      g_fd = -1;
 static int      g_degraded = 1;
 static uint32_t g_seq;
 static char     g_hint[96];
+static char     g_subject[96];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct {
@@ -183,6 +184,15 @@ static int rpc_locked(uint16_t op, const ps_wr *args, ps_args *out, uint16_t *st
     return 0;
 }
 
+/* PING 响应的第 4 个参数就是服务端判定的主体（subject）。绝不信任
+ * app_id_hint；libpro 只拿它来决定 CFG 键是否自动补 app.<id>. 前缀。 */
+static void update_subject_locked(const ps_args *resp)
+{
+    char s[96];
+    if (ps_arg_str(resp, 3, s, sizeof(s)) == PS_OK)
+        snprintf(g_subject, sizeof(g_subject), "%s", s);
+}
+
 int pro_init(const char *app_id_hint)
 {
     pthread_mutex_lock(&g_lock);
@@ -216,6 +226,7 @@ int pro_init(const char *app_id_hint)
         pthread_mutex_unlock(&g_lock);
         return 1;
     }
+    update_subject_locked(&resp);
 
     g_degraded = 0;
     pthread_mutex_unlock(&g_lock);
@@ -247,7 +258,10 @@ int pro_ping(uint32_t *caps)
     ps_args resp;
     uint16_t st = 0;
     int rc = rpc_locked(PS_OP_PING, NULL, &resp, &st);
-    if (rc == 0 && st == PS_OK) g_degraded = 0;
+    if (rc == 0 && st == PS_OK) {
+        g_degraded = 0;
+        update_subject_locked(&resp);
+    }
     if (rc == 0 && st == PS_OK && caps) {
         int64_t v = 0;
         if (ps_arg_i64(&resp, 1, &v) == PS_OK) *caps = (uint32_t)v;
@@ -354,19 +368,86 @@ int pro_get_many(uint64_t mask, int *vals)
     return 0;
 }
 
-/* ---------------- 后续里程碑 ---------------- */
+/* ---------------- 配置（M2） ---------------- */
+
+/* caller 必须持有 g_lock。app:<id> 主体自动补 app.<id>. 前缀（§4.2）；
+ * system/owner 不加前缀。 */
+static int cfg_full_key_locked(const char *key, char *out, size_t cap)
+{
+    if (!key || !*key || !out || cap == 0) return -PRO_EINVAL;
+    if (!strncmp(g_subject, "app:", 4)) {
+        char prefix[96];
+        snprintf(prefix, sizeof(prefix), "app.%s.", g_subject + 4);
+        if (!strncmp(key, prefix, strlen(prefix)))
+            snprintf(out, cap, "%s", key);
+        else
+            snprintf(out, cap, "%s%s", prefix, key);
+    } else {
+        snprintf(out, cap, "%s", key);
+    }
+    return 0;
+}
 
 int pro_cfg_get_str(const char *key, char *buf, size_t n)
 {
-    (void)key; (void)buf; (void)n;
-    return -PRO_ENOSUPPORT;      /* M2 */
+    if (!key || !*key || !buf || n == 0) return -PRO_EINVAL;
+
+    pthread_mutex_lock(&g_lock);
+    char full[CFG_KEY_MAX + 96];
+    if (cfg_full_key_locked(key, full, sizeof(full)) < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -PRO_EINVAL;
+    }
+
+    ps_wr args;
+    ps_wr_init(&args, 0);
+    ps_wr_str(&args, full);
+
+    ps_args resp;
+    uint16_t st = 0;
+    int rc = rpc_locked(PS_OP_CFG_GET, &args, &resp, &st);
+    if (rc < 0) { pthread_mutex_unlock(&g_lock); return rc; }
+    if (st != PS_OK) { pthread_mutex_unlock(&g_lock); return -(int)st; }
+
+    char tmp[CFG_VAL_MAX];
+    if (ps_arg_str(&resp, 0, tmp, sizeof(tmp)) != PS_OK) {
+        pthread_mutex_unlock(&g_lock);
+        return -PRO_EINTERNAL;
+    }
+    if (strlen(tmp) >= n) {
+        pthread_mutex_unlock(&g_lock);
+        return -PRO_EINVAL;
+    }
+    strcpy(buf, tmp);
+    pthread_mutex_unlock(&g_lock);
+    return 0;
 }
 
 int pro_cfg_set_str(const char *key, const char *val)
 {
-    (void)key; (void)val;
-    return -PRO_ENOSUPPORT;      /* M2 */
+    if (!key || !*key || !val) return -PRO_EINVAL;
+
+    pthread_mutex_lock(&g_lock);
+    char full[CFG_KEY_MAX + 96];
+    if (cfg_full_key_locked(key, full, sizeof(full)) < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return -PRO_EINVAL;
+    }
+
+    ps_wr args;
+    ps_wr_init(&args, 0);
+    ps_wr_str(&args, full);
+    ps_wr_str(&args, val);
+
+    ps_args resp;
+    uint16_t st = 0;
+    int rc = rpc_locked(PS_OP_CFG_SET, &args, &resp, &st);
+    pthread_mutex_unlock(&g_lock);
+    if (rc < 0) return rc;
+    return st == PS_OK ? 0 : -(int)st;
 }
+
+/* ---------------- 后续里程碑 ---------------- */
 
 int pro_subscribe(uint64_t mask, pro_ev_cb cb, void *ud)
 {

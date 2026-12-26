@@ -2,8 +2,9 @@
  *
  * M1：帧协议 + epoll 单线程事件循环 + SYS_PING / SYS_GET / SYS_SET /
  *     SYS_GET_MANY + 逐消息凭据与主体判定 + 默认 deny 的权限校验 + REGISTER。
- *     CFG_* / EV_* / LOG_WRITE / PERM_REQUEST / PHONE_DIAL 在后续里程碑补齐，
- *     当前一律返回 E_NOSUPPORT（不假装成功）。
+ * M2：CFG_GET / CFG_SET / CFG_DEL + config.db（原子写、.bak、CRC、schema 只读）
+ *     + 旧 system.conf 一次性迁移；EV_* / LOG_WRITE / PERM_REQUEST / PHONE_DIAL
+ *     在后续里程碑补齐，当前一律返回 E_NOSUPPORT（不假装成功）。
  *
  * 安全要点：
  *   - socket 0666，但每条消息取 SCM_CREDENTIALS，主体按沙箱根 inode 判定
@@ -512,7 +513,14 @@ static int op_ping(conn_t *c, uint32_t seq, const char *subject)
     ps_wr_init(&w, PS_OK);
     ps_wr_i64(&w, PS_VER);
     ps_wr_mask(&w, sys_caps());
-    ps_wr_str(&w, audit_healthy() ? "ok" : "degraded:audit");
+    char health[96] = "ok";
+    if (!audit_healthy()) snprintf(health, sizeof(health), "degraded:audit");
+    if (!cfgdb_healthy()) {
+        size_t l = strlen(health);
+        if (!strcmp(health, "ok")) snprintf(health, sizeof(health), "degraded:config");
+        else snprintf(health + l, sizeof(health) - l, ":config");
+    }
+    ps_wr_str(&w, health);
     ps_wr_str(&w, subject);
     conn_reply(c, seq, &w);
     return PS_OK;
@@ -684,6 +692,116 @@ static int op_perm_revoke(conn_t *c, uint32_t seq, const ps_args *args, const ch
     return PS_OK;
 }
 
+/* ---------------- 配置（M2） ---------------- */
+
+/* 键归属（§4.2）：
+ *   app:<id> 只能访问 app.<id>.*（隐式授权，不需要 cfg.write）；
+ *   system/owner 只能访问 system.* / ui.* / device.*（需 cfg.read/write）。
+ * libpro 会给 app 主题自动补 app.<id>. 前缀；服务端仍然强制校验，
+ * 不能靠客户端自觉。 */
+static int cfg_resolve_key(const char *subject, const char *key,
+                           char *out, size_t cap)
+{
+    if (!subject || !key || !*key || !out || cap == 0) return PS_EINVAL;
+
+    if (!strncmp(subject, "app:", 4)) {
+        const char *id = subject + 4;
+        if (!*id) return PS_EPERM;
+        char prefix[CFG_KEY_MAX + 16];
+        snprintf(prefix, sizeof(prefix), "app.%s.", id);
+        size_t pl = strlen(prefix);
+        if (strncmp(key, prefix, pl) != 0) return PS_EPERM;
+        if (key[pl] == '\0') return PS_EINVAL;
+        if (!cfgdb_key_valid(key) || strlen(key) >= cap) return PS_EINVAL;
+        snprintf(out, cap, "%s", key);
+        return PS_OK;
+    }
+
+    if (strcmp(subject, "system") && strcmp(subject, "owner")) return PS_EPERM;
+    if (!cfgdb_key_valid(key) || strlen(key) >= cap) return PS_EINVAL;
+    if (strncmp(key, "system.", 7) && strncmp(key, "ui.", 3) &&
+        strncmp(key, "device.", 7))
+        return PS_EPERM;
+    snprintf(out, cap, "%s", key);
+    return PS_OK;
+}
+
+static int op_cfg_get(conn_t *c, uint32_t seq, const ps_args *args, const char *subject)
+{
+    char key[CFG_KEY_MAX], full[CFG_KEY_MAX];
+    if (ps_arg_str(args, 0, key, sizeof(key)) != PS_OK) return PS_EINVAL;
+    int rc = cfg_resolve_key(subject, key, full, sizeof(full));
+    if (rc != PS_OK) return rc;
+    if (strncmp(subject, "app:", 4) && !subject_allowed(subject, PERM_CFG_READ))
+        return PS_EPERM;
+
+    char val[CFG_VAL_MAX];
+    rc = cfgdb_get(full, val, sizeof(val));
+    if (rc != PS_OK) return rc;
+
+    ps_wr w;
+    ps_wr_init(&w, PS_OK);
+    ps_wr_str(&w, val);
+    conn_reply(c, seq, &w);
+    return PS_OK;
+}
+
+static int op_cfg_set(conn_t *c, uint32_t seq, const ps_args *args, const char *subject)
+{
+    char key[CFG_KEY_MAX], val[CFG_VAL_MAX], full[CFG_KEY_MAX], old[CFG_VAL_MAX] = "";
+    if (ps_arg_str(args, 0, key, sizeof(key)) != PS_OK) return PS_EINVAL;
+    if (ps_arg_str(args, 1, val, sizeof(val)) != PS_OK) return PS_EINVAL;
+    int rc = cfg_resolve_key(subject, key, full, sizeof(full));
+    if (rc != PS_OK) {
+        audit_write(subject, "CFG_SET", key, rc);
+        return rc;
+    }
+    if (strncmp(subject, "app:", 4) && !subject_allowed(subject, PERM_CFG_WRITE)) {
+        audit_write(subject, "CFG_SET", full, PS_EPERM);
+        return PS_EPERM;
+    }
+
+    int existed = cfgdb_get(full, old, sizeof(old)) == PS_OK;
+    rc = cfgdb_set(full, val);
+    char detail[512];
+    snprintf(detail, sizeof(detail), "%s old=%s new=%s", full,
+             existed ? old : "-", val);
+    audit_write(subject, "CFG_SET", detail, rc);
+    if (rc != PS_OK) return rc;
+
+    ps_wr w;
+    ps_wr_init(&w, PS_OK);
+    conn_reply(c, seq, &w);
+    return PS_OK;
+}
+
+static int op_cfg_del(conn_t *c, uint32_t seq, const ps_args *args, const char *subject)
+{
+    char key[CFG_KEY_MAX], full[CFG_KEY_MAX], old[CFG_VAL_MAX] = "";
+    if (ps_arg_str(args, 0, key, sizeof(key)) != PS_OK) return PS_EINVAL;
+    int rc = cfg_resolve_key(subject, key, full, sizeof(full));
+    if (rc != PS_OK) {
+        audit_write(subject, "CFG_DEL", key, rc);
+        return rc;
+    }
+    if (strncmp(subject, "app:", 4) && !subject_allowed(subject, PERM_CFG_WRITE)) {
+        audit_write(subject, "CFG_DEL", full, PS_EPERM);
+        return PS_EPERM;
+    }
+
+    int existed = cfgdb_get(full, old, sizeof(old)) == PS_OK;
+    rc = cfgdb_del(full);
+    char detail[512];
+    snprintf(detail, sizeof(detail), "%s old=%s", full, existed ? old : "-");
+    audit_write(subject, "CFG_DEL", detail, rc);
+    if (rc != PS_OK) return rc;
+
+    ps_wr w;
+    ps_wr_init(&w, PS_OK);
+    conn_reply(c, seq, &w);
+    return PS_OK;
+}
+
 /* ---------------- 分发 ---------------- */
 
 static void dispatch(conn_t *c, const ps_cred *cred, uint32_t seq, const uint8_t *payload, size_t len)
@@ -734,11 +852,17 @@ static void dispatch(conn_t *c, const ps_cred *cred, uint32_t seq, const uint8_t
     case PS_OP_PERM_REVOKE:
         rc = op_perm_revoke(c, seq, args, subject);
         break;
+    case PS_OP_CFG_GET:
+        rc = op_cfg_get(c, seq, args, subject);
+        break;
+    case PS_OP_CFG_SET:
+        rc = op_cfg_set(c, seq, args, subject);
+        break;
+    case PS_OP_CFG_DEL:
+        rc = op_cfg_del(c, seq, args, subject);
+        break;
     /* PS_OP_REGISTER 随自研应用运行时 papp 一起移除：没有沙箱进程需要注册。
      * 保留 opcode 定义以兼容旧客户端，落到 default 回 PS_ENOSUPPORT。 */
-    case PS_OP_CFG_GET:
-    case PS_OP_CFG_SET:
-    case PS_OP_CFG_DEL:
     case PS_OP_PERM_REQUEST:
     case PS_OP_EV_SUBSCRIBE:
     case PS_OP_EV_UNSUB:
@@ -993,6 +1117,8 @@ int main(int argc, char **argv)
 
     if (permdb_init() < 0) warn("权限库初始化失败，按空库运行（全部 deny）");
     audit_init();
+    if (cfgdb_init() < 0)
+        warn("配置库不可用/只读（degraded=config），CFG_* 写入将返回 E_BUSY");
 
     g_lfd = open_listener();
     if (g_lfd < 0) return 1;

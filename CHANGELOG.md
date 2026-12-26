@@ -5,7 +5,7 @@ ProperOS 的版本变更记录。
 - 系统标识：`ProperOS`
 - 系统版本：`25.0.0`
 
-## [未发布]
+## [25.0.0v8] - 2026-12-26
 
 对应 issue #3（25.0.0v5 虚拟 GPU：Plasma 点不亮扫描输出、会话回落不彻底）
 与 design-proposal/proloader-and-stboot.md v2.1（§13–§16 多卷组与分区感知启动）。
@@ -39,6 +39,21 @@ ProperOS 的版本变更记录。
   bootctl / 安装器共用同一套角色过滤与配对规则。
 - 新增 `system/src/tests/test_volume.c` 与 `test-volume-contract.sh`，覆盖
   volume.conf 解析、角色/配对过滤、按卷状态路径、跨组件契约与安装器安全流程。
+- M4 Recovery TUI：连续 rescue 第 3 次起在交互控制台进入恢复菜单——重试启动
+  （同时清 `a_tries`/`b_tries`/`rescue_count`）、回滚到另一槽并清除其 tries、
+  恢复 shell（子进程，退出回菜单）、导出 `boot.log` 到 ESP、关机；
+  `properos.recovery=1` 在加载本卷 slotstate 后直接进入恢复菜单，不再丢状态。
+- M4/L4 引导耗时：ProLoader 每个阶段写 `boot stage: ... elapsed_ms=...` 到
+  `boot.log`，移交前把 `last_boot_elapsed_ms` 写入本卷 slotstate；StBoot 的
+  `/run/properos/boot.status` 增加 `elapsed_ms`、`volume`、`data`；
+  `proloader status` / `properos-bootctl status` 显示 `last boot ms`。
+- ProSD M2 配置库：`config.db` 按设计落地二进制格式（`PSDB` header + CRC32）、
+  原子写 + `.bak` 备份 + 更高 schema 只读；实现 `CFG_GET` / `CFG_SET` / `CFG_DEL`
+  （按主体归属 `app.<id>.*` / `system.*` / `ui.*` / `device.*`，写操作全量审计）；
+  `libpro` 的 `pro_cfg_get_str` / `pro_cfg_set_str` 不再是 stub，从 PING 响应的
+  第 4 参数取服务端 subject 并为 `app:` 主体自动补键前缀；PING 的健康字段会带上
+  `degraded:config`；旧 `/data/home/.config/properos/system.conf` 首次启动一次性迁移。
+  新增 `system/src/tests/test_cfgdb.c` 与 `test-prosd-contract.sh` 并挂进 `make test`。
 
 ### 变更
 

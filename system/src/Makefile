@@ -41,7 +41,7 @@ LIBPRO     := $(BIN)/libpro.a
 
 # ProSD：系统属性/配置/权限/事件的唯一服务
 PROSD_SRC := prosd/main.c prosd/proto.c prosd/sysfs.c prosd/backends.c \
-             prosd/permdb.c prosd/audit.c
+             prosd/permdb.c prosd/audit.c prosd/cfgdb.c
 
 # 25.x 起系统的软件一律来自 Debian/KDE：自研的应用运行时 papp 与包管理器
 # ppkg 已移除，apt 就是默认包管理器，也不再有任何 dpkg 劫持/转包。

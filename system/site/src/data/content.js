@@ -57,51 +57,51 @@ export const features = [
     terminal: [
       { type: 'prompt', text: 'uname -a' },
       { type: 'out', text: 'Linux properos 7.3.6 #1 SMP aarch64 GNU/Linux' },
-      { type: 'prompt', text: 'ppkg list --installed' },
-      { type: 'out', text: 'clock  files  settings  terminal  camera ...' },
+      { type: 'prompt', text: 'apt list --installed | head' },
+      { type: 'out', text: 'kwin-wayland/trixie  plasma-mobile/trixie  ...' },
     ],
   },
   {
-    id: 'ppkg',
+    id: 'apps',
     icon: 'cube',
     size: 'md',
-    title: '应用就是 ppkg 包',
-    body: '开发一个应用 = 写 `manifest.json` 与界面 JSON，`ppkg-app.py build` 出一个 `.ppkg`，`ppkg install` 装到 `/opt/properos/apps`，桌面自动出现入口。渲染由 C 写的运行时完成，不使用 WebView。',
+    title: '应用来自 Debian/KDE',
+    body: '系统本体与用户应用统一由 Debian trixie 的 `apt` / `dpkg` 管理；桌面应用以标准 `.desktop` 注册，Discover 走 PackageKit + apt 后端。',
     ticks: [
-      '应用作为 Wayland 客户端开窗口，输入与输入法由 KWin 统一投递',
-      '数据与动作统一走 `nv_source` / `nv_action`',
-      '应用不编译、不打包 WebView，包内只有描述与资源',
+      '普通 Wayland 客户端，输入与输入法由 KWin 统一投递',
+      '`apt install` / `apt remove` 行为与 Debian 一致',
+      '安装文件落在 `/data` 的 `/usr` overlay，可按槽回滚',
     ],
   },
   {
     id: 'packages',
     icon: 'layers',
     size: 'md',
-    title: 'ppkg 与 apt 双包管理',
-    body: '应用与系统组件同一种格式：`.ppkg` 带 `PKGINFO`、逐文件 SHA-256 与可选签名，卸载走同一套数据库。同时接入 Debian trixie 源，`.deb` 先转成 `.ppkg` 再安装。',
-    ticks: ['`ppkg build / install / verify / remove`', '`apt install` 可直接用，内核包走三层拦截'],
+    title: 'apt 直接管理，无自研包格式',
+    body: '25.0.0 已移除 papp / ppkg / .ppkg / .papp 与 dpkg-shim；apt/dpkg 原生工作，dpkg 数据库与 apt lists 按 A/B 槽隔离在 /data/slots/<slot>。',
+    ticks: ['`apt update && apt install <包>`', '`plasma-discover`（PackageKit + apt）'],
   },
   {
     id: 'boot',
     icon: 'shield',
     size: 'md',
     title: 'ProLoader · A/B 引导',
-    body: 'initramfs 第一阶段即自研引导器：槽选择、SHA-256 校验、失败回滚、应急 shell。StBoot 负责挂载 `/data`、首启播种可写层，再 `switch_root`。',
-    ticks: ['`properos-bootctl status / rollback / sync`', '首启自动 `mark-good`'],
+    body: 'initramfs 第一阶段即 ProLoader：多卷组 volume.conf、启动菜单、SHA-256/Ed25519 校验、失败回滚与恢复菜单。StBoot 负责挂载配对 `/data`、首启播种可写层，再 `switch_root`。',
+    ticks: ['`properos-bootctl status / confirm / rollback / sync / list`', '启动 90 秒后由 health 门控 confirm，清零未确认 tries'],
   },
   {
     id: 'containers',
     icon: 'server',
     size: 'wide',
     title: '容器与沙箱运行时',
-    body: '系统内建 rootful podman（netavark 网络、overlay 存储、cgroup v2），可直接跑容器；`papp` 用 namespace 与降权（uid 10000、默认无网络）隔离普通应用。',
-    ticks: ['`podman run --rm -p 8080:80 nginx:alpine`', '`papp install / run / pack`'],
+    body: '系统内建 rootful podman（netavark 网络、overlay 存储、cgroup v2），可直接跑容器。',
+    ticks: ['`podman run --rm -p 8080:80 nginx:alpine`', '默认不 privileged、不暴露端口'],
   },
 ];
 
 export const layers = [
   { idx: '01', title: '界面层', body: 'Plasma Mobile（KWin + mobileshell）· properos-session 会话 · whiptail 安装向导 · Wayland 应用', tag: 'Qt / Wayland / KDE' },
-  { idx: '02', title: '系统层', body: 'properd 服务与应用管理（Unix socket，崩溃重启）· papp 沙箱 · ppkg 系统包 · apt 兼容层', tag: 'C · daemon' },
+  { idx: '02', title: '系统层', body: 'properd 服务管理（Unix socket，崩溃重启）· prosd 系统属性与配置库 · libpro 客户端库 · apt/dpkg（Debian trixie）', tag: 'C · daemon' },
   { idx: '03', title: '运行层', body: 'systemd 单元 · podman（rootful、netavark、overlay、cgroup v2）· 网络与时间同步', tag: 'systemd · OCI' },
   { idx: '04', title: '引导层', body: 'ProLoader 槽选择与校验 · StBoot 数据分区与首启播种 · GRUB 2.06 arm64-efi', tag: 'initramfs' },
   { idx: '05', title: '内核层', body: 'Linux 7.3.6 LTS，显示 / 触摸 / 存储 / 网络 / 容器驱动全部内建，无需 initrd 加载模块', tag: 'aarch64' },
@@ -111,7 +111,7 @@ export const stackCompare = [
   { from: 'ProLoader Activity', to: 'initramfs 第一阶段' },
   { from: 'StBoot 初始化', to: '数据分区 + 首启播种' },
   { from: 'system.myu', to: 'properd + systemd' },
-  { from: '.jupk 模块', to: 'ppkg 应用包' },
+  { from: '.jupk 模块', to: 'apt 应用包（Debian/KDE）' },
   { from: 'Termux 终端', to: '内建 PTY 终端' },
 ];
 
@@ -176,7 +176,7 @@ export const downloads = [
   },
   {
     key: 'source', kind: '源码', title: '完整源代码', primary: false, cta: '下载源码',
-    body: '`src/`、`apps/`、`installer/`、`build/`、`overlay/`、`tools/`、`docs/` 与内核 defconfig，不含二进制产物。',
+    body: '`src/`、`installer/`、`build/`、`overlay/`、`tools/`、`docs/` 与内核 defconfig，不含二进制产物。',
   },
 ];
 
@@ -217,37 +217,28 @@ sudo bash build/arch/arm64/40-image.sh     # GPT 镜像
 sudo bash build/arch/arm64/50-iso.sh       # 安装 ISO`,
   },
   {
-    id: 'app', label: '开发应用',
-    lead: '应用以 `.ppkg` 交付：一个目录 = 一个应用，打包脚本产出标准 ppkg，装机后落在 `/opt/properos/apps`。',
-    hint: '界面 JSON 只是描述，数据与动作仍由运行时的 `nv_source` / `nv_action` 提供；包内每个文件都进 `FILES` 清单，`ppkg verify` 逐条校验。',
-    code: String.raw`mkdir -p myapp/ui && cd myapp
-cat > manifest.json <<'EOF'
-{ "id": "miao.byusistudio.hello", "name": "示例", "version": "25.0.0",
-  "icon": "store", "color": "#3E7BFF", "entry": "ui/main.json",
-  "permissions": ["run"] }
-EOF
-echo '{ "title": "示例", "pages": [ { "id": "home",
-        "root": { "t": "label", "text": "你好，ProperOS" } } ] }' > ui/main.json
-
-python3 tools/ppkg-app.py build . ../myapp.ppkg   # PKGINFO + FILES + payload/
-sudo ppkg install ../myapp.ppkg   # 装到 /opt/properos/apps，桌面出现入口
-properos-app /opt/properos/apps/myapp   # 不装也能直接跑目录`,
+    id: 'app', label: '安装应用',
+    lead: '系统软件与桌面应用统一由 `apt` 从 Debian trixie 软件源安装；图形入口是 Discover。',
+    hint: '`/usr` 与 `/etc` 的写入落在 `/data/overlay/<slot>/`，系统分区保持只读；`dpkg`/`apt lists` 按槽隔离在 `/data/slots/<slot>/`。',
+    code: String.raw`sudo apt update
+sudo apt install htop
+plasma-discover   # 图形软件中心（PackageKit + apt 后端）`,
   },
 ];
 
 export const cmdGrid = [
   { title: '槽位与回滚', cmds: ['properos-bootctl status', 'properos-bootctl rollback'] },
-  { title: '安装应用', cmds: ['ppkg install clock.ppkg', 'papp run miao.byusistudio.hello'] },
-  { title: '包与服务', cmds: ['ppkg list', 'properd status properd'] },
+  { title: '安装应用', cmds: ['sudo apt install htop', 'plasma-discover'] },
+  { title: '服务与配置', cmds: ['properd status properd', 'properos-bootctl list'] },
   { title: '容器', cmds: ['podman run --rm -p 8080:80 nginx:alpine'] },
 ];
 
 export const limits = [
   { no: '01', title: 'Secure Boot', body: '引导器自签，未购买微软 UEFI CA。用 `properos-mok-enroll` 生成 MOK、签名并登记后可在开启 Secure Boot 的固件上启动；否则在固件里关掉。' },
   { no: '02', title: '设备树', body: '通用镜像面向 QEMU virt 与已提供 UEFI 的设备。真机可在构建时指定 `PROPEROS_DTB`，DTB 写入 `/dtb` 由 GRUB 加载。' },
-  { no: '03', title: 'A/B 槽', body: '安装器只填充 A 槽。执行 `properos-bootctl sync` 补齐 B 槽后即可切换与回滚。' },
+  { no: '03', title: 'A/B 槽', body: '安装器同时填充 A/B 槽；启动 90 秒后由 properd health 门控 `properos-bootctl confirm` 清零 tries，连续未确认才回滚。' },
   { no: '04', title: '中文控制台', body: '图形界面全中文；纯文本控制台仍为 ASCII——内核控制台字体上限 512 字形，放不下 CJK。' },
-  { no: '05', title: '渲染性能', body: '无 GPU 用户态，fbdev 路径整屏重绘 25–40 ms（720×1280）；TCG 虚拟机下动画会掉帧。', wide: true },
+  { no: '05', title: '渲染性能', body: 'KWin 走 GBM/EGL；没有 virgl 的虚拟 GPU 会退回 kms_swrast 软件渲染，TCG 下首次启动可能很慢（看门狗最多等 240 秒）。', wide: true },
 ];
 
 export const footerColumns = [

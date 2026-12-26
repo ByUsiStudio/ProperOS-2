@@ -21,11 +21,20 @@
 #define PROSD_SUB_SOCK   PROSD_RUN_DIR "/sub.sock"
 #define PROSD_LOG_SOCK   PROSD_RUN_DIR "/log.sock"
 
+#ifndef PROSD_STATE_DIR
 #define PROSD_STATE_DIR  "/data/etc/properos"
+#endif
 #define PROSD_PERM_DB    PROSD_STATE_DIR "/perm.db"
 #define PROSD_RATE_DB    PROSD_STATE_DIR "/rate.db"
+#define PROSD_CFG_DB     PROSD_STATE_DIR "/config.db"
+#define PROSD_CFG_BAK    PROSD_CFG_DB ".bak"
+#define PROSD_CFG_SCHEMA 1
 #define PROSD_AUDIT_LOG  "/data/log/audit.log"
 #define PROSD_APP_DIR    "/data/apps"
+
+/* 配置键/值上限（与 config.db record 布局一致） */
+#define CFG_KEY_MAX      64
+#define CFG_VAL_MAX      192
 
 /* ---------- 帧协议 ---------- */
 #define PS_MAGIC        0x5053
@@ -192,5 +201,13 @@ int permdb_set(const char *pkg, const char *signer, const char *perm,
 int permdb_list(const char *pkg, char *out, size_t cap);   /* 逗号分隔 */
 int permdb_revoke_all(const char *pkg);
 const char *permdb_signer(const char *pkg);
+
+/* ---------- 配置库（M2） ---------- */
+int  cfgdb_init(void);
+int  cfgdb_healthy(void);
+int  cfgdb_key_valid(const char *key);
+int  cfgdb_get(const char *key, char *out, size_t cap);
+int  cfgdb_set(const char *key, const char *val);
+int  cfgdb_del(const char *key);
 
 #endif /* PROSD_H */
