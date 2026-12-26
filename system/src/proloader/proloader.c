@@ -769,6 +769,12 @@ static int resolve_system(char *out, size_t outlen)
         snprintf(out, outlen, "%s", buf);
         return 0;
     }
+    /* M10：GRUB 的 root=PARTUUID=... 与 ProLoader 的探测口径对齐。
+     * 只在旧式无 volume.conf 的单卷兜底路径里使用；有卷组元数据时系统卷
+     * 由启动菜单/选中卷决定，不能被某条 GRUB 条目的 root= 写死。 */
+    if (cmdline_get("root", buf, sizeof(buf)) && !strncmp(buf, "PARTUUID=", 9) &&
+        dev_by_partuuid(buf + 9, out, outlen) == 0)
+        return 0;
     if (dev_by_partname("properos-system", out, outlen) == 0) return 0;
     if (dev_by_partuuid(kv_get(&g_cfg, "system_partuuid", ""), out, outlen) == 0) return 0;
 

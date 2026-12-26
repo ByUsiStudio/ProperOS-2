@@ -68,8 +68,11 @@ static int resolve_data(char *out, size_t outlen)
 static int mount_data(const char *dev, const char *target)
 {
     static const char *types[] = { "ext4", "f2fs", "btrfs" };
+    /* M5：ext4 遇到元数据错误自动转只读，避免带病继续写把数据越写越坏。
+     * 完整的离线 fsck 需要 initramfs 带 e2fsprogs，本轮先落这个最低保障。 */
+    static const char *opts[]  = { "rw,errors=remount-ro", "rw", "rw" };
     for (size_t i = 0; i < ARRAY_LEN(types); i++) {
-        if (mount(dev, target, types[i], MS_NOSUID | MS_NODEV, "rw") == 0) {
+        if (mount(dev, target, types[i], MS_NOSUID | MS_NODEV, opts[i]) == 0) {
             info("data partition %s mounted (%s)", dev, types[i]);
             return 0;
         }
