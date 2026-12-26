@@ -88,6 +88,9 @@ ProperOS 的版本变更记录。
 - StBoot 不再把带 volume.conf 的 `/data/etc` 误当成旧版 `/etc` 种子迁进
   overlay upper（否则数据卷的 `role=data` 会覆盖系统卷元数据）；旧种子迁移后
   也会移除混入的 `properos/volume.conf`。
+- 补齐 v2.0 方案中的两处遗留：`/data` 的 ext4 以 `errors=remount-ro` 挂载（M5
+  最低保障）；旧式无 volume.conf 的单卷兜底识别 GRUB 传入的 `root=PARTUUID=`
+  （M10，多卷菜单仍以选中的 volume.conf 为准）。
 
 ### 测试
 
