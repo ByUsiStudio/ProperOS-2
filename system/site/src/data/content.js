@@ -160,7 +160,7 @@ export const apps = [
   { image: '/assets/img/app-clock.webp', title: '时钟', meta: '真实时区换算', alt: '时钟应用：本地时间、北京东京伦敦纽约世界时钟与秒表' },
   { image: '/assets/img/app-terminal.webp', title: '终端', meta: 'PTY + 登录 shell', alt: '终端应用：黑色终端窗口显示 root@properos:~# 提示符' },
   { image: '/assets/img/app-music.webp', title: '音乐', meta: 'WAV 解析 + pacat 送流', alt: '音乐应用：扫描到的音频文件与播放状态' },
-  { image: '/assets/img/app-store.webp', title: '应用商店', meta: 'ppkg 真实索引', alt: '应用商店：已安装应用、可安装应用与本地包列表' },
+  { image: '/assets/img/app-store.webp', title: '软件中心', meta: 'Discover · PackageKit + apt', alt: 'Discover 软件中心：浏览与安装 Debian 软件包' },
   { image: '/assets/img/app-phone.webp', title: '电话', meta: 'ModemManager', alt: '电话应用：调制解调器列表与拨号界面' },
   { image: '/assets/img/app-camera.webp', title: '相机', meta: 'V4L2 单帧抓拍', alt: '相机应用：V4L2 采集设备列表与拍照按钮' },
 ];
